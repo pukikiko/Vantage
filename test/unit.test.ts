@@ -9,6 +9,7 @@ import {
   isPrivateHost,
 } from "../src/http";
 import { buildOutputM3U, looksLikeHtml, parseM3U, suggestPlaylistName, type ParsedChannel } from "../src/m3u";
+import { renderLoginPage } from "../src/login";
 import {
   buildRegionOrder,
   isRegionId,
@@ -235,6 +236,22 @@ https://other.example/seg.ts
     expect(resolveHlsReference("skd://key", "https://a.example/x.m3u8")).toBeNull();
     expect(resolveHlsReference("http://127.0.0.1/a.ts", "https://a.example/x.m3u8", false)).toBeNull();
     expect(resolveHlsReference("http://127.0.0.1/a.ts", "https://a.example/x.m3u8", true)).toBe("http://127.0.0.1/a.ts");
+  });
+});
+
+describe("public sign-in page", () => {
+  it("never describes what the application does, configured or not", () => {
+    for (const configured of [true, false]) {
+      const html = renderLoginPage({ configured });
+      expect(html).toContain("Vantage");
+      expect(html).not.toMatch(/iptv|relay|stream|playlist|\bm3u\b|proxy|television|\btv\b/i);
+    }
+    const configuredPage = renderLoginPage({ configured: true });
+    expect(configuredPage).toContain("<h1>Sign in</h1>");
+    expect(configuredPage).not.toContain("ADMIN_PASSWORD");
+    const unconfiguredPage = renderLoginPage({ configured: false });
+    expect(unconfiguredPage).toContain("ADMIN_PASSWORD");
+    expect(unconfiguredPage).not.toContain("login-form");
   });
 });
 

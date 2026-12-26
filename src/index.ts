@@ -781,10 +781,9 @@ async function getPlaylistChannels(env: Env, playlistId: string, url: URL): Prom
   if (!row) return apiError(404, "Playlist not found");
   const playlistRegion = normalizePlaylistRegion(row);
 
+  // D1 limits LIKE patterns to 50 bytes; trim overly long / multi-byte queries
+  // instead of rejecting the search.
   const rawSearch = url.searchParams.get("search") ?? "";
-  if (new TextEncoder().encode(rawSearch).byteLength > 45) {
-    return apiError(400, "Search query is too long (max 45 bytes)");
-  }
   const search = truncateUtf8(rawSearch.trim(), 45);
   const group = (url.searchParams.get("group") ?? "").slice(0, 160);
   const limit = parseIntParam(url.searchParams.get("limit"), CHANNEL_PAGE_LIMIT, 1, MAX_CHANNEL_PAGE_LIMIT);

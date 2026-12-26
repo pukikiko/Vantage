@@ -349,6 +349,7 @@ describe("player feed + relay security", () => {
 
     const wrongKey = await fetchFeed(`/f/fk_${"A".repeat(43)}/playlist.m3u`);
     expect(wrongKey.status).toBe(404);
+    expect(await wrongKey.text()).toBe("Not found");
     expect(wrongKey.headers.get("access-control-allow-origin")).toBe("*");
     const missing = await fetchFeed("/f/nope/playlist.m3u");
     expect(missing.status).toBe(404);
