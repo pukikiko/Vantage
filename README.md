@@ -51,7 +51,7 @@ Cloudflare does not offer country-level location hints. `apac-ne` objects can sp
 2. If none exists, create the next `apac-ne` shard, read its real country from inside the object, and record the result in D1 (`egress_nodes`).
 3. Repeat until a node lands in the target country (up to 32 pool nodes total), then cache and pin it for that profile.
 
-Pool placement is still **best effort**. The Egress Lab shows the actual result. If Cloudflare assigns all pool nodes elsewhere, the API returns a clear error; the built-in test suite simulates the pool landing in KIX/NRT before ICN to verify the retry logic.
+Pool placement is still **best effort**. The Regions panel shows the actual result. If Cloudflare assigns all pool nodes elsewhere, the API returns a clear error; the built-in test suite simulates the pool landing in KIX/NRT before ICN to verify the retry logic.
 
 Useful fallbacks: for `jp` you can add `apac-ne` or `apac-se` as failover regions, and for `kr` `apac-ne` or `apac`. If none of your pool nodes land in the target country, using a VPS/proxy in that country as an upstream origin is the only guaranteed alternative — this Worker intentionally relies on Cloudflare egress only.
 
