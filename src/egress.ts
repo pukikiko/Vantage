@@ -1,0 +1,591 @@
+import { DurableObject } from "cloudflare:workers";
+import type { Env } from "./env";
+import { MAX_POOL_NODES, UPSTREAM_CONNECT_TIMEOUT_MS } from "./env";
+import { getRegion, type RegionId, type RegionHint } from "./regions";
+
+// ---------------------------------------------------------------------------
+// Shared types
+// ---------------------------------------------------------------------------
+
+export type EgressMethod = "GET" | "HEAD";
+
+export interface EgressRequest {
+  url: string;
+  method?: EgressMethod;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+}
+
+export interface EgressAttempt {
+  region: RegionId;
+  ok: boolean;
+  status?: number;
+  error?: string;
+  durationMs?: number;
+}
+
+export interface EgressMeta {
+  region: RegionId;
+  upstreamUrl: string;
+  colo: string;
+  durationMs: number;
+  status: number;
+  error?: string;
+  node?: string;
+  attempts: EgressAttempt[];
+}
+
+export interface EgressResult {
+  response: Response;
+  meta: EgressMeta;
+}
+
+const META_UPSTREAM_URL = "x-iptv-meta-upstream-url";
+const META_COLO = "x-iptv-meta-colo";
+const META_DURATION = "x-iptv-meta-duration-ms";
+const META_ERROR = "x-iptv-meta-error";
+
+const ALLOWED_UPSTREAM_HEADERS = new Set([
+  "user-agent",
+  "referer",
+  "origin",
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "range",
+  "if-range",
+  "cache-control",
+  "pragma",
+]);
+
+function sanitizeHeaders(input: Record<string, string> | undefined): Headers {
+  const headers = new Headers();
+  if (!input) return headers;
+  for (const [key, value] of Object.entries(input)) {
+    const lower = key.toLowerCase();
+    if (!ALLOWED_UPSTREAM_HEADERS.has(lower)) continue;
+    if (typeof value !== "string" || /[\r\n]/.test(value)) continue;
+    headers.set(lower, value);
+  }
+  return headers;
+}
+
+function encodeHeaderValue(value: string): string {
+  return encodeURIComponent(value.slice(0, 400));
+}
+
+function coloFromRay(cfRay: string | null): string {
+  if (!cfRay) return "";
+  const match = /-([A-Za-z]{3})$/.exec(cfRay.trim());
+  return match?.[1] ? match[1]!.toUpperCase() : "";
+}
+
+function describeError(error: unknown, timeoutMs: number): string {
+  if (error instanceof Error) {
+    if (error.name === "AbortError" || error.name === "TimeoutError") {
+      return `Upstream connection timed out after ${Math.round(timeoutMs / 1000)}s`;
+    }
+    const message = error.message || error.name;
+    return message.length > 240 ? `${message.slice(0, 237)}...` : message;
+  }
+  return "Upstream request failed";
+}
+
+export class EgressTransportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EgressTransportError";
+  }
+}
+
+export class UpstreamFailure extends Error {
+  attempts: EgressAttempt[];
+
+  constructor(attempts: EgressAttempt[]) {
+    super(`Upstream request failed — ${formatAttempts(attempts)}`);
+    this.name = "UpstreamFailure";
+    this.attempts = attempts;
+  }
+}
+
+export function formatAttempts(attempts: EgressAttempt[]): string {
+  if (attempts.length === 0) return "no regions attempted";
+  return attempts
+    .map(
+      (attempt) =>
+        `${getRegion(attempt.region).code}: ${attempt.error ?? (attempt.status ? `HTTP ${attempt.status}` : "failed")}`,
+    )
+    .join("; ");
+}
+
+export function isOkStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+export function attemptFromResult(result: EgressResult, ok: boolean, error?: string): EgressAttempt {
+  return {
+    region: result.meta.region,
+    ok,
+    status: result.meta.status,
+    durationMs: result.meta.durationMs,
+    ...(error ? { error } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Durable Object: a pinned regional relay
+// ---------------------------------------------------------------------------
+
+export class Egress extends DurableObject<Env> {
+  override async fetch(request: Request): Promise<Response> {
+    if (request.method !== "POST") {
+      return new Response("Method not allowed", { status: 405 });
+    }
+
+    let payload: EgressRequest;
+    try {
+      payload = (await request.json()) as EgressRequest;
+    } catch {
+      return new Response("Bad request", { status: 400 });
+    }
+
+    let target: URL;
+    try {
+      target = new URL(payload.url);
+    } catch {
+      return new Response("Bad upstream URL", { status: 400 });
+    }
+    if (target.protocol !== "http:" && target.protocol !== "https:") {
+      return new Response("Unsupported upstream protocol", { status: 400 });
+    }
+
+    const method: EgressMethod = payload.method === "HEAD" ? "HEAD" : "GET";
+    const timeoutMs = Math.min(Math.max(Number(payload.timeoutMs) || UPSTREAM_CONNECT_TIMEOUT_MS, 1_000), 60_000);
+    const headers = sanitizeHeaders(payload.headers);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const startedAt = Date.now();
+
+    try {
+      // `fetch()` runs inside this Durable Object, so the subrequest leaves from
+      // the data center where the object was placed via its locationHint.
+      const upstream = await fetch(target.toString(), {
+        method,
+        headers,
+        redirect: "follow",
+        signal: controller.signal,
+      });
+      // Once response headers arrive, stop the connect timer. Streaming bodies
+      // (live TV, long VOD) must not be cut off by it.
+      clearTimeout(timer);
+
+      const responseHeaders = new Headers(upstream.headers);
+      responseHeaders.delete("set-cookie");
+      responseHeaders.delete("set-cookie2");
+      const upstreamUrl = upstream.url || target.toString();
+      responseHeaders.set(META_UPSTREAM_URL, upstreamUrl);
+      responseHeaders.set(META_DURATION, String(Date.now() - startedAt));
+      const colo = coloFromRay(upstream.headers.get("cf-ray"));
+      if (colo) responseHeaders.set(META_COLO, colo);
+
+      return new Response(upstream.body, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers: responseHeaders,
+      });
+    } catch (error) {
+      clearTimeout(timer);
+      const message = describeError(error, timeoutMs);
+      return new Response(null, {
+        status: 502,
+        headers: {
+          [META_ERROR]: encodeHeaderValue(message),
+          [META_DURATION]: String(Date.now() - startedAt),
+        },
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Worker-side fetch helpers
+// ---------------------------------------------------------------------------
+
+const FIXED_NODE_PREFIX = "vantage-egress:v1:";
+const POOL_NODE_PREFIX = "vantage-egress:pool:";
+const DEFAULT_PROBE_URL = "https://www.cloudflare.com/cdn-cgi/trace";
+
+async function fetchDirect(region: RegionId, init: EgressRequest): Promise<EgressResult> {
+  const target = new URL(init.url);
+  const method: EgressMethod = init.method === "HEAD" ? "HEAD" : "GET";
+  const timeoutMs = Math.min(Math.max(Number(init.timeoutMs) || UPSTREAM_CONNECT_TIMEOUT_MS, 1_000), 60_000);
+  const headers = sanitizeHeaders(init.headers);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const startedAt = Date.now();
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(target.toString(), {
+      method,
+      headers,
+      redirect: "follow",
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+  } catch (error) {
+    clearTimeout(timer);
+    throw new EgressTransportError(describeError(error, timeoutMs));
+  }
+
+  const responseHeaders = new Headers(upstream.headers);
+  responseHeaders.delete("set-cookie");
+  responseHeaders.delete("set-cookie2");
+  const colo = coloFromRay(upstream.headers.get("cf-ray"));
+  return {
+    response: new Response(upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: responseHeaders,
+    }),
+    meta: {
+      region,
+      upstreamUrl: upstream.url || target.toString(),
+      colo,
+      durationMs: Date.now() - startedAt,
+      status: upstream.status,
+      node: "edge",
+      attempts: [],
+    },
+  };
+}
+
+/** Send one request through a specific Durable Object relay node. */
+async function fetchViaNode(
+  env: Env,
+  nodeName: string,
+  hint: RegionHint,
+  region: RegionId,
+  init: EgressRequest,
+  knownColo?: string | null,
+): Promise<EgressResult> {
+  // The hint is honored when the object is first created; later calls route to
+  // the same pinned object regardless of where they enter Cloudflare's network.
+  const id = env.EGRESS.idFromName(nodeName);
+  const stub = env.EGRESS.get(id, { locationHint: hint });
+
+  let response: Response;
+  try {
+    response = await stub.fetch("https://egress.internal/fetch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        url: init.url,
+        method: init.method ?? "GET",
+        headers: init.headers ?? {},
+        timeoutMs: init.timeoutMs ?? UPSTREAM_CONNECT_TIMEOUT_MS,
+      } satisfies EgressRequest),
+    });
+  } catch (error) {
+    throw new EgressTransportError(describeError(error, UPSTREAM_CONNECT_TIMEOUT_MS));
+  }
+
+  if (response.headers.get(META_ERROR)) {
+    const message = decodeURIComponent(response.headers.get(META_ERROR) ?? "Upstream request failed");
+    await response.body?.cancel().catch(() => undefined);
+    throw new EgressTransportError(message);
+  }
+
+  const headers = new Headers(response.headers);
+  const upstreamUrl = headers.get(META_UPSTREAM_URL) || init.url;
+  const colo = headers.get(META_COLO) || knownColo || "";
+  const durationMs = Number(headers.get(META_DURATION)) || 0;
+  headers.delete(META_UPSTREAM_URL);
+  headers.delete(META_COLO);
+  headers.delete(META_DURATION);
+  headers.delete(META_ERROR);
+
+  return {
+    response: new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    }),
+    meta: {
+      region,
+      upstreamUrl,
+      colo,
+      durationMs,
+      status: response.status,
+      node: nodeName,
+      attempts: [],
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Country-targeted pool (jp / kr)
+// ---------------------------------------------------------------------------
+
+interface PoolNode {
+  name: string;
+  colo: string;
+  country: string;
+}
+
+interface PoolCacheEntry extends PoolNode {
+  expiresAt: number;
+}
+
+const poolCache = new WeakMap<D1Database, Map<string, PoolCacheEntry>>();
+const POOL_CACHE_TTL_MS = 60_000;
+
+function cachePoolNode(db: D1Database, region: RegionId, node: PoolNode): void {
+  let map = poolCache.get(db);
+  if (!map) {
+    map = new Map();
+    poolCache.set(db, map);
+  }
+  map.set(region, { ...node, expiresAt: Date.now() + POOL_CACHE_TTL_MS });
+}
+
+function getCachedPoolNode(db: D1Database, region: RegionId): PoolNode | null {
+  const entry = poolCache.get(db)?.get(region);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    poolCache.get(db)?.delete(region);
+    return null;
+  }
+  return { name: entry.name, colo: entry.colo, country: entry.country };
+}
+
+function parseTrace(text: string): { colo: string; country: string } {
+  const values: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const index = line.indexOf("=");
+    if (index <= 0) continue;
+    values[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+  }
+  return {
+    colo: (values.colo ?? "").toUpperCase(),
+    country: (values.loc ?? "").toUpperCase(),
+  };
+}
+
+function buildTraceUrl(env: Env, region: RegionId, nodeName: string): string {
+  const traceUrl = new URL(env.PROBE_URL || DEFAULT_PROBE_URL);
+  traceUrl.searchParams.set("_vantage_probe", `${Date.now()}`);
+  traceUrl.searchParams.set("_vantage_target", region);
+  traceUrl.searchParams.set("_vantage_node", nodeName);
+  return traceUrl.toString();
+}
+
+const TRACE_HEADERS: Record<string, string> = {
+  "user-agent": "vantage-iptv-proxy/1.0 (egress-probe)",
+  accept: "text/plain",
+  "accept-encoding": "identity",
+};
+
+async function probeViaNode(
+  env: Env,
+  nodeName: string,
+  hint: RegionHint,
+  region: RegionId,
+): Promise<{ colo: string; country: string; latencyMs: number; node: string }> {
+  const result = await fetchViaNode(
+    env,
+    nodeName,
+    hint,
+    region,
+    { url: buildTraceUrl(env, region, nodeName), method: "GET", timeoutMs: 12_000, headers: TRACE_HEADERS },
+    null,
+  );
+  if (!isOkStatus(result.meta.status)) {
+    await result.response.body?.cancel().catch(() => undefined);
+    throw new EgressTransportError(`Probe endpoint returned HTTP ${result.meta.status}`);
+  }
+  const text = await result.response.text();
+  const { colo, country } = parseTrace(text);
+  if (!colo) throw new EgressTransportError("Probe endpoint did not report a Cloudflare colo");
+  return { colo, country, latencyMs: result.meta.durationMs, node: nodeName };
+}
+
+async function findPoolNodeInDb(env: Env, hint: RegionHint, targetCountry: string): Promise<PoolNode | null> {
+  const row = await env.DB.prepare(
+    `SELECT name, colo, country FROM egress_nodes
+     WHERE hint = ? AND country = ? AND status = 'ready' AND colo IS NOT NULL
+     ORDER BY latency_ms ASC, shard ASC
+     LIMIT 1`,
+  )
+    .bind(hint, targetCountry)
+    .first<{ name: string; colo: string; country: string }>();
+  if (!row) return null;
+  return { name: row.name, colo: row.colo, country: row.country };
+}
+
+/**
+ * Find a relay node verified in the country targeted by `region` ("jp"/"kr").
+ *
+ * apac-ne objects can spawn in KIX/NRT (Japan) or ICN (South Korea). We create
+ * pool shards one at a time, read the real colo/country from a trace request
+ * made inside each object, and reuse the first node that landed in the target
+ * country. Verified nodes stay pinned, so later requests are a cached lookup.
+ */
+export async function resolvePoolNode(env: Env, region: RegionId): Promise<PoolNode> {
+  const info = getRegion(region);
+  if (!info.hint || !info.targetCountry) {
+    throw new EgressTransportError(`${info.code} is not a country-targeted region`);
+  }
+  const hint = info.hint;
+  const targetCountry = info.targetCountry;
+
+  const cached = getCachedPoolNode(env.DB, region);
+  if (cached) return cached;
+
+  const existing = await findPoolNodeInDb(env, hint, targetCountry);
+  if (existing) {
+    cachePoolNode(env.DB, region, existing);
+    return existing;
+  }
+
+  for (let attempt = 0; attempt < MAX_POOL_NODES; attempt++) {
+    const stats = await env.DB.prepare(
+      "SELECT COALESCE(MAX(shard), -1) AS max_shard, COUNT(*) AS total FROM egress_nodes WHERE hint = ?",
+    )
+      .bind(hint)
+      .first<{ max_shard: number; total: number }>();
+    const total = Number(stats?.total ?? 0);
+    if (total >= MAX_POOL_NODES) break;
+
+    const shard = Number(stats?.max_shard ?? -1) + 1;
+    const name = `${POOL_NODE_PREFIX}${hint}:${shard}`;
+    const claimed = await env.DB.prepare(
+      "INSERT OR IGNORE INTO egress_nodes (name, hint, shard, status, created_at) VALUES (?, ?, ?, 'probing', ?)",
+    )
+      .bind(name, hint, shard, new Date().toISOString())
+      .run();
+    if (!claimed.meta.changes) continue; // Another request claimed this shard first.
+
+    try {
+      const probe = await probeViaNode(env, name, hint, region);
+      await env.DB.prepare(
+        `UPDATE egress_nodes
+         SET colo = ?, country = ?, latency_ms = ?, status = 'ready', last_probed_at = ?
+         WHERE name = ?`,
+      )
+        .bind(probe.colo, probe.country, probe.latencyMs, new Date().toISOString(), name)
+        .run();
+
+      if (probe.country === targetCountry) {
+        const node: PoolNode = { name, colo: probe.colo, country: probe.country };
+        cachePoolNode(env.DB, region, node);
+        return node;
+      }
+    } catch (error) {
+      // Leave the node out of the pool and try the next shard.
+      await env.DB.prepare("UPDATE egress_nodes SET status = 'error', last_probed_at = ? WHERE name = ?")
+        .bind(new Date().toISOString(), name)
+        .run()
+        .catch(() => undefined);
+      console.warn(`Relay pool probe failed for ${name}:`, error instanceof Error ? error.message : error);
+    }
+  }
+
+  const raced = await findPoolNodeInDb(env, hint, targetCountry);
+  if (raced) {
+    cachePoolNode(env.DB, region, raced);
+    return raced;
+  }
+
+  throw new EgressTransportError(
+    `Could not place a relay in ${info.name}. Cloudflare did not assign any of the ${MAX_POOL_NODES} apac-ne pool nodes to ${targetCountry}. Try again later or choose another region.`,
+  );
+}
+
+/** Send one request through the relay selected for `region` (or directly for auto). */
+export async function fetchViaRegion(env: Env, region: RegionId, init: EgressRequest): Promise<EgressResult> {
+  const info = getRegion(region);
+  if (!info.hint) return fetchDirect(region, init);
+
+  if (info.targetCountry) {
+    const node = await resolvePoolNode(env, region);
+    return await fetchViaNode(env, node.name, info.hint, region, init, node.colo);
+  }
+
+  return await fetchViaNode(env, `${FIXED_NODE_PREFIX}${info.hint}`, info.hint, region, init);
+}
+
+// ---------------------------------------------------------------------------
+// Egress Lab probe
+// ---------------------------------------------------------------------------
+
+export interface ProbeResult {
+  region: RegionId;
+  colo: string;
+  country: string;
+  latencyMs: number;
+  hint: string | null;
+  bestEffort: boolean;
+  node: string;
+  poolSize?: number;
+}
+
+export async function probeRegion(env: Env, region: RegionId): Promise<ProbeResult> {
+  const info = getRegion(region);
+
+  if (!info.hint) {
+    const target = `${DEFAULT_PROBE_URL}`;
+    const traceUrl = buildTraceUrl(env, region, "edge");
+    const result = await fetchDirect(region, {
+      url: traceUrl || target,
+      method: "GET",
+      timeoutMs: 12_000,
+      headers: TRACE_HEADERS,
+    });
+    if (!isOkStatus(result.meta.status)) {
+      await result.response.body?.cancel().catch(() => undefined);
+      throw new EgressTransportError(`Probe endpoint returned HTTP ${result.meta.status}`);
+    }
+    const { colo, country } = parseTrace(await result.response.text());
+    if (!colo) throw new EgressTransportError("Probe endpoint did not report a Cloudflare colo");
+    return {
+      region,
+      colo,
+      country,
+      latencyMs: result.meta.durationMs,
+      hint: null,
+      bestEffort: false,
+      node: "edge",
+    };
+  }
+
+  if (info.targetCountry) {
+    const node = await resolvePoolNode(env, region);
+    const probe = await probeViaNode(env, node.name, info.hint, region);
+    const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM egress_nodes WHERE hint = ?")
+      .bind(info.hint)
+      .first<{ count: number }>();
+    return {
+      region,
+      colo: probe.colo,
+      country: probe.country,
+      latencyMs: probe.latencyMs,
+      hint: info.hint,
+      bestEffort: info.bestEffort,
+      node: node.name,
+      poolSize: Number(count?.count ?? 0),
+    };
+  }
+
+  const nodeName = `${FIXED_NODE_PREFIX}${info.hint}`;
+  const probe = await probeViaNode(env, nodeName, info.hint, region);
+  return {
+    region,
+    colo: probe.colo,
+    country: probe.country,
+    latencyMs: probe.latencyMs,
+    hint: info.hint,
+    bestEffort: info.bestEffort,
+    node: probe.node,
+  };
+}

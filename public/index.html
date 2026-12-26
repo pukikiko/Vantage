@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d0f12">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Vantage</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/vendor/hls.min.js"></script>
+  <script defer src="/vendor/mpegts.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Vantage">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M5 6l7 13 7-13" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="brand-name">Vantage</span>
+      </a>
+      <div class="topbar-right">
+        <button class="btn btn-ghost btn-sm" type="button" data-action="open-lab">Regions</button>
+        <button class="btn btn-ghost btn-sm btn-signout" type="button" data-action="logout" title="Sign out">
+          <span>Sign out</span>
+        </button>
+        <button class="btn btn-primary btn-sm" type="button" data-action="open-add">Add playlist</button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="sidebar" aria-label="Playlists">
+        <div class="side-head">
+          <span class="side-title">Playlists</span>
+          <span id="playlistCount" class="count">0</span>
+        </div>
+        <div id="playlistList" class="playlist-list" role="navigation" aria-label="Saved playlists"></div>
+      </aside>
+
+      <main id="main" class="main" tabindex="-1">
+        <div class="boot">
+          <span class="spinner"></span>
+          <span>Loading</span>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>

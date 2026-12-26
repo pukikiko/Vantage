@@ -1,0 +1,962 @@
+import {
+  buildClearSessionCookie,
+  buildSessionCookie,
+  createSessionToken,
+  isAdminAuthenticated,
+  isAuthConfigured,
+  passwordMatches,
+  requireAdminPage,
+  unauthorizedApiResponse,
+} from "./auth";
+import {
+  attemptFromResult,
+  Egress,
+  EgressTransportError,
+  fetchViaRegion,
+  formatAttempts,
+  isOkStatus,
+  probeRegion,
+  type EgressAttempt,
+} from "./egress";
+import type { Env } from "./env";
+import {
+  CHANNEL_PAGE_LIMIT,
+  DEFAULT_USER_AGENT,
+  MAX_CHANNEL_PAGE_LIMIT,
+  MAX_CHANNELS,
+  MAX_PLAYLIST_BYTES,
+  PLAYLIST_FETCH_TIMEOUT_MS,
+} from "./env";
+import {
+  channelToJson,
+  ensureSchema,
+  getChannelById,
+  getChannelPage,
+  getChannelWithPlaylist,
+  getGroups,
+  getPlaylist,
+  getPlaylistByFeedKey,
+  insertParsedChannels,
+  listAllChannels,
+  listPlaylists,
+  newFeedKey,
+  newId,
+  normalizePlaylistRegion,
+  playlistToJson,
+  type ChannelRow,
+} from "./db";
+import {
+  apiError,
+  applyCors,
+  BodyTooLargeError,
+  checkHttpUrl,
+  json,
+  nowIso,
+  preflightResponse,
+  readTextWithLimit,
+  textResponse,
+  truncateUtf8,
+} from "./http";
+import { renderLoginPage } from "./login";
+import {
+  buildOutputM3U,
+  looksLikeHtml,
+  parseM3U,
+  sanitizeDownloadFilename,
+  suggestNameFromContent,
+  suggestPlaylistName,
+  type ParsedChannel,
+} from "./m3u";
+import {
+  buildRegionOrder,
+  DEFAULT_REGION,
+  formatRegionList,
+  isRegionId,
+  normalizeFallbackRegions,
+  parseStoredFallbacks,
+  REGIONS,
+  type RegionId,
+} from "./regions";
+import {
+  buildUpstreamHeaders,
+  handleFeedResourceRequest,
+  handleFeedStreamRequest,
+  probeChannel,
+} from "./stream";
+
+export { Egress };
+
+const VERSION = "1.0.0";
+
+const PRESETS: Array<{
+  id: string;
+  name: string;
+  description: string;
+  url: string;
+  region: RegionId;
+}> = [
+  {
+    id: "jp",
+    name: "Japan · iptv-org",
+    description: "Japanese channels from iptv-org. Streams are geo-locked and need a Japanese IP.",
+    url: "https://iptv-org.github.io/iptv/countries/jp.m3u",
+    region: "jp",
+  },
+  {
+    id: "kr",
+    name: "South Korea · iptv-org",
+    description: "South Korean channels from iptv-org. Streams are geo-locked and need a South Korean IP.",
+    url: "https://iptv-org.github.io/iptv/countries/kr.m3u",
+    region: "kr",
+  },
+];
+
+// ---------------------------------------------------------------------------
+// API errors
+// ---------------------------------------------------------------------------
+
+class ApiProblem extends Error {
+  status: number;
+  extra: Record<string, unknown>;
+
+  constructor(status: number, message: string, extra: Record<string, unknown> = {}) {
+    super(message);
+    this.name = "ApiProblem";
+    this.status = status;
+    this.extra = extra;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Worker handler / router
+// ---------------------------------------------------------------------------
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      await ensureSchema(env.DB);
+      return await route(request, env);
+    } catch (error) {
+      if (error instanceof ApiProblem) {
+        return apiError(error.status, error.message, error.extra);
+      }
+      console.error("Unhandled worker error:", error);
+      return apiError(500, "Internal server error");
+    }
+  },
+} satisfies ExportedHandler<Env>;
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  if (path === "/healthz") {
+    return json({ ok: true, version: VERSION });
+  }
+
+  // Public auth surface: the login page and its three endpoints.
+  if (path === "/login") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return textResponse("Method not allowed", 405, { Allow: "GET, HEAD" });
+    }
+    if (await isAdminAuthenticated(request, env)) {
+      return redirectResponse("/");
+    }
+    return new Response(request.method === "HEAD" ? null : renderLoginPage({ configured: isAuthConfigured(env) }), {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff",
+        "x-robots-tag": "noindex, nofollow",
+        "referrer-policy": "no-referrer",
+      },
+    });
+  }
+
+  if (path === "/api/auth/login" || path === "/api/auth/session" || path === "/api/auth/logout") {
+    return await handleAuthRoute(request, env, path);
+  }
+
+  // Player-facing relay routes: authenticated by per-playlist feed keys.
+  if (path.startsWith("/f/")) {
+    return await routeFeed(request, env, url);
+  }
+
+  // Everything else — dashboard, static assets and admin API — requires a session.
+  if (path.startsWith("/api/")) {
+    if (!(await isAdminAuthenticated(request, env))) return unauthorizedApiResponse();
+    return await routeApi(request, env, url);
+  }
+
+  const denied = await requireAdminPage(request, env);
+  if (denied) return denied;
+
+  if (env.ASSETS) return await env.ASSETS.fetch(request);
+  return textResponse("Not found", 404);
+}
+
+function redirectResponse(location: string): Response {
+  return new Response(null, { status: 302, headers: { Location: location, "cache-control": "no-store" } });
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function safeJson(data: unknown, init: ResponseInit = {}): Response {
+  const response = json(data, init);
+  response.headers.set("x-content-type-options", "nosniff");
+  return response;
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+async function handleAuthRoute(request: Request, env: Env, path: string): Promise<Response> {
+  if (path === "/api/auth/session") {
+    if (request.method !== "GET") return apiError(405, "Method not allowed");
+    return safeJson({
+      configured: isAuthConfigured(env),
+      authenticated: await isAdminAuthenticated(request, env),
+    });
+  }
+
+  if (path === "/api/auth/login") {
+    if (request.method !== "POST") return apiError(405, "Method not allowed");
+    if (!isAuthConfigured(env)) {
+      return apiError(503, "ADMIN_PASSWORD is not configured for this Worker. Set it with `wrangler secret put ADMIN_PASSWORD`.");
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonObject(request);
+    } catch (error) {
+      if (error instanceof ApiProblem) return apiError(error.status, error.message);
+      throw error;
+    }
+    if (!passwordMatches(env, body.password)) {
+      // Slow down naive password guessing without blocking the event loop long.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return apiError(401, "Incorrect password.");
+    }
+    const token = await createSessionToken(env);
+    const response = safeJson({ ok: true });
+    response.headers.set("set-cookie", buildSessionCookie(request, token));
+    return response;
+  }
+
+  // POST /api/auth/logout
+  if (request.method !== "POST") return apiError(405, "Method not allowed");
+  const response = safeJson({ ok: true });
+  response.headers.set("set-cookie", buildClearSessionCookie(request));
+  return response;
+}
+
+// ---------------------------------------------------------------------------
+// Player feed routes: /f/:feedKey/playlist.m3u, /f/:feedKey/s/:cid, /f/:feedKey/r/:cid
+// ---------------------------------------------------------------------------
+
+async function routeFeed(request: Request, env: Env, url: URL): Promise<Response> {
+  const path = url.pathname;
+
+  let match = /^\/f\/([^/]+)\/playlist(?:\.m3u)?$/.exec(path);
+  if (match) {
+    return await handleFeedPlaylistRequest(request, env, url, safeDecode(match[1]!));
+  }
+
+  match = /^\/f\/([^/]+)\/s\/([^/]+)$/.exec(path);
+  if (match) {
+    return await handleFeedStreamRequest(request, env, safeDecode(match[1]!), safeDecode(match[2]!));
+  }
+
+  match = /^\/f\/([^/]+)\/r\/([^/]+)$/.exec(path);
+  if (match) {
+    return await handleFeedResourceRequest(request, env, safeDecode(match[1]!), safeDecode(match[2]!));
+  }
+
+  return textResponse("Not found", 404, { "x-robots-tag": "noindex" });
+}
+
+
+async function handleFeedPlaylistRequest(
+  request: Request,
+  env: Env,
+  url: URL,
+  feedKey: string,
+): Promise<Response> {
+  if (request.method === "OPTIONS") return preflightResponse();
+  const method = request.method === "HEAD" ? "HEAD" : request.method === "GET" ? "GET" : null;
+  if (!method) return textResponse("Method not allowed", 405, { Allow: "GET, HEAD, OPTIONS" }, true);
+
+  const row = await getPlaylistByFeedKey(env.DB, feedKey);
+  if (!row) return textResponse("Not found", 404, { "x-robots-tag": "noindex" }, true);
+
+  const regionParam = url.searchParams.get("region");
+  if (regionParam !== null && !isRegionId(regionParam)) {
+    return textResponse("Bad request", 400, {}, true);
+  }
+  const forcedRegion = regionParam && isRegionId(regionParam) ? regionParam : null;
+
+  const channels = await listAllChannels(env.DB, row.id);
+  const playlistRegion = normalizePlaylistRegion(row);
+  const body = buildOutputM3U({
+    origin: url.origin,
+    feedKey,
+    playlistRegion,
+    channels: channels.map((channel) => ({
+      id: channel.id,
+      name: channel.name,
+      groupTitle: channel.group_title,
+      tvgId: channel.tvg_id,
+      tvgName: channel.tvg_name,
+      tvgLogo: channel.tvg_logo,
+      regionOverride: channel.region_override,
+    })),
+    regionOverride: forcedRegion,
+  });
+
+  const headers = applyCors(
+    new Headers({
+      "content-type": "audio/x-mpegurl; charset=utf-8",
+      "content-disposition": `inline; filename="${sanitizeDownloadFilename(row.name)}.m3u"`,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-proxy-region": forcedRegion ?? playlistRegion,
+      "x-channel-count": String(channels.length),
+      "x-robots-tag": "noindex, nofollow",
+      "referrer-policy": "no-referrer",
+    }),
+  );
+
+  return new Response(method === "HEAD" ? null : body, { status: 200, headers });
+}
+
+// ---------------------------------------------------------------------------
+// API request helpers
+// ---------------------------------------------------------------------------
+
+async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
+  const raw = await request.text();
+  if (new TextEncoder().encode(raw).byteLength > MAX_PLAYLIST_BYTES + 512 * 1024) {
+    throw new ApiProblem(413, "Request body is too large");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ApiProblem(400, "Request body must be valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new ApiProblem(400, "Request body must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseRegionField(value: unknown, fieldName = "region"): RegionId {
+  if (!isRegionId(value)) {
+    throw new ApiProblem(400, `Invalid ${fieldName}. Supported regions: ${formatRegionList()}`);
+  }
+  return value;
+}
+
+function parseFallbackField(value: unknown, primary: RegionId): RegionId[] {
+  const parsed = normalizeFallbackRegions(value, primary);
+  if (parsed === null) {
+    throw new ApiProblem(400, `Invalid fallbackRegions. Use an array of supported region ids: ${formatRegionList()}`);
+  }
+  return parsed;
+}
+
+function parseNameField(value: unknown, { required }: { required: boolean }): string | undefined {
+  if (value === undefined) {
+    if (required) throw new ApiProblem(400, "Playlist name is required");
+    return undefined;
+  }
+  if (typeof value !== "string") throw new ApiProblem(400, "name must be a string");
+  const name = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  if (!name) {
+    if (required) throw new ApiProblem(400, "Playlist name cannot be empty");
+    return undefined;
+  }
+  if (name.length > 100) throw new ApiProblem(400, "Playlist name must be 100 characters or fewer");
+  return name;
+}
+
+function parseUserAgentField(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") throw new ApiProblem(400, "userAgent must be a string or null");
+  const cleaned = value.replace(/[\r\n\u0000]+/g, " ").trim();
+  if (!cleaned) return null;
+  if (cleaned.length > 500) throw new ApiProblem(400, "userAgent must be 500 characters or fewer");
+  return cleaned;
+}
+
+function parseRefererField(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") throw new ApiProblem(400, "referer must be a string or null");
+  const cleaned = value.replace(/[\r\n\u0000]+/g, "").trim();
+  if (!cleaned) return null;
+  if (cleaned.length > 1500) throw new ApiProblem(400, "referer must be 1500 characters or fewer");
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("bad protocol");
+  } catch {
+    throw new ApiProblem(400, "referer must be a valid http:// or https:// URL");
+  }
+  return cleaned;
+}
+
+function parseSourceUrlField(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new ApiProblem(400, "A playlist URL is required");
+  }
+  return value.trim();
+}
+
+function parseIntParam(value: string | null, fallback: number, min: number, max: number): number {
+  if (value === null || value === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+// ---------------------------------------------------------------------------
+// Playlist ingestion
+// ---------------------------------------------------------------------------
+
+interface EgressSummary {
+  region: RegionId;
+  colo: string;
+  durationMs: number;
+  attempts: EgressAttempt[];
+}
+
+interface LoadedPlaylist {
+  channels: ParsedChannel[];
+  skipped: number;
+  egress: EgressSummary | null;
+}
+
+function validateParsedChannels(parsed: { channels: ParsedChannel[]; skipped: number }, text: string): void {
+  if (looksLikeHtml(text)) {
+    throw new ApiProblem(422, "The source returned an HTML page, not an M3U playlist");
+  }
+  if (parsed.channels.length === 0) {
+    throw new ApiProblem(
+      422,
+      "No playable channels found. Make sure the playlist contains http:// or https:// stream URLs.",
+      { skipped: parsed.skipped },
+    );
+  }
+  if (parsed.channels.length > MAX_CHANNELS) {
+    throw new ApiProblem(422, `Playlist has too many channels (${parsed.channels.length}); the limit is ${MAX_CHANNELS}`);
+  }
+}
+
+async function loadFromUrl(
+  env: Env,
+  url: string,
+  region: RegionId,
+  fallbacks: RegionId[],
+  userAgent: string | null,
+  referer: string | null,
+): Promise<LoadedPlaylist> {
+  const allowPrivate = env.ALLOW_PRIVATE_HOSTS === "true";
+  const urlCheck = checkHttpUrl(url, allowPrivate);
+  if (!urlCheck.ok) throw new ApiProblem(400, `Invalid playlist URL: ${urlCheck.error}`);
+
+  const order = buildRegionOrder(region, fallbacks);
+  const headers = buildUpstreamHeaders({ userAgent: userAgent || undefined, referer: referer || undefined });
+  const attempts: EgressAttempt[] = [];
+
+  for (const attemptRegion of order) {
+    let result: Awaited<ReturnType<typeof fetchViaRegion>> | null = null;
+    try {
+      result = await fetchViaRegion(env, attemptRegion, {
+        url: urlCheck.url!.toString(),
+        method: "GET",
+        headers,
+        timeoutMs: PLAYLIST_FETCH_TIMEOUT_MS,
+      });
+      const status = result.meta.status;
+      if (!isOkStatus(status) || status === 204) {
+        attempts.push(attemptFromResult(result, false, status === 204 ? "Empty response (HTTP 204)" : `HTTP ${status}`));
+        await result.response.body?.cancel().catch(() => undefined);
+        continue;
+      }
+
+      let text: string;
+      try {
+        text = await readTextWithLimit(result.response, MAX_PLAYLIST_BYTES);
+      } catch (error) {
+        if (error instanceof BodyTooLargeError) throw new ApiProblem(413, "Playlist is larger than the 5 MB limit");
+        throw error;
+      }
+
+      if (looksLikeHtml(text)) {
+        attempts.push(attemptFromResult(result, false, "Returned HTML instead of M3U"));
+        continue;
+      }
+
+      const parsed = parseM3U(text, { baseUrl: result.meta.upstreamUrl || url, allowPrivateHosts: allowPrivate });
+      if (parsed.channels.length === 0) {
+        attempts.push(attemptFromResult(result, false, "No playable channels found"));
+        continue;
+      }
+      if (parsed.channels.length > MAX_CHANNELS) {
+        throw new ApiProblem(422, `Playlist has too many channels (${parsed.channels.length}); the limit is ${MAX_CHANNELS}`);
+      }
+
+      attempts.push(attemptFromResult(result, true));
+      return {
+        channels: parsed.channels,
+        skipped: parsed.skipped,
+        egress: {
+          region: result.meta.region,
+          colo: result.meta.colo,
+          durationMs: result.meta.durationMs,
+          attempts,
+        },
+      };
+    } catch (error) {
+      if (error instanceof ApiProblem) throw error;
+      const message = error instanceof Error ? error.message : "Upstream request failed";
+      if (result) {
+        attempts.push(attemptFromResult(result, false, message));
+        await result.response.body?.cancel().catch(() => undefined);
+      } else {
+        attempts.push({ region: attemptRegion, ok: false, error: message });
+      }
+    }
+  }
+
+  throw new ApiProblem(502, `Could not load playlist — ${formatAttempts(attempts)}`, { attempts });
+}
+
+function loadFromText(env: Env, content: string): LoadedPlaylist {
+  if (new TextEncoder().encode(content).byteLength > MAX_PLAYLIST_BYTES) {
+    throw new ApiProblem(413, "Playlist content is larger than the 5 MB limit");
+  }
+  if (looksLikeHtml(content)) {
+    throw new ApiProblem(422, "The pasted content is HTML, not an M3U playlist");
+  }
+  const parsed = parseM3U(content, { baseUrl: null, allowPrivateHosts: env.ALLOW_PRIVATE_HOSTS === "true" });
+  validateParsedChannels(parsed, content);
+  return { channels: parsed.channels, skipped: parsed.skipped, egress: null };
+}
+
+// ---------------------------------------------------------------------------
+// Admin API router
+// ---------------------------------------------------------------------------
+
+async function routeApi(request: Request, env: Env, url: URL): Promise<Response> {
+  try {
+    return await handleApi(request, env, url);
+  } catch (error) {
+    if (error instanceof ApiProblem) {
+      return apiError(error.status, error.message, error.extra);
+    }
+    throw error;
+  }
+}
+
+async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
+  const path = url.pathname;
+  const method = request.method;
+
+  if (path === "/api/health") {
+    return safeJson({ ok: true, version: VERSION });
+  }
+
+  if (path === "/api/config") {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    return safeJson({
+      app: { name: "Vantage IPTV Proxy", version: VERSION },
+      regions: REGIONS,
+      presets: PRESETS,
+      defaults: { region: DEFAULT_REGION, userAgent: DEFAULT_USER_AGENT },
+      limits: {
+        maxPlaylistBytes: MAX_PLAYLIST_BYTES,
+        maxChannels: MAX_CHANNELS,
+        channelPageLimit: CHANNEL_PAGE_LIMIT,
+      },
+    });
+  }
+
+  // GET /api/regions/probe?region=jp
+  if (path === "/api/regions/probe") {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    const region = parseRegionField(url.searchParams.get("region") ?? undefined);
+    try {
+      const result = await probeRegion(env, region);
+      return safeJson({ ok: true, ...result });
+    } catch (error) {
+      return apiError(502, error instanceof EgressTransportError ? error.message : "Probe failed");
+    }
+  }
+
+  // /api/playlists
+  if (path === "/api/playlists") {
+    if (method === "GET") {
+      const rows = await listPlaylists(env.DB);
+      return safeJson({ playlists: rows.map(playlistToJson) });
+    }
+    if (method === "POST") return await createPlaylist(request, env);
+    return apiError(405, "Method not allowed");
+  }
+
+  // /api/playlists/:id
+  let match = /^\/api\/playlists\/([^/]+)$/.exec(path);
+  if (match) {
+    const playlistId = safeDecode(match[1]!);
+    if (method === "GET") return await getPlaylistDetail(env, playlistId);
+    if (method === "PATCH") return await updatePlaylist(request, env, playlistId);
+    if (method === "DELETE") return await deletePlaylist(env, playlistId);
+    return apiError(405, "Method not allowed");
+  }
+
+  // /api/playlists/:id/refresh
+  match = /^\/api\/playlists\/([^/]+)\/refresh$/.exec(path);
+  if (match) {
+    if (method !== "POST") return apiError(405, "Method not allowed");
+    return await refreshPlaylist(env, safeDecode(match[1]!));
+  }
+
+  // /api/playlists/:id/rotate-feed
+  match = /^\/api\/playlists\/([^/]+)\/rotate-feed$/.exec(path);
+  if (match) {
+    if (method !== "POST") return apiError(405, "Method not allowed");
+    return await rotateFeedKey(env, safeDecode(match[1]!));
+  }
+
+  // /api/playlists/:id/channels
+  match = /^\/api\/playlists\/([^/]+)\/channels$/.exec(path);
+  if (match) {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    return await getPlaylistChannels(env, safeDecode(match[1]!), url);
+  }
+
+  // /api/playlists/:id/channels/:channelId/probe
+  match = /^\/api\/playlists\/([^/]+)\/channels\/([^/]+)\/probe$/.exec(path);
+  if (match) {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    const playlistId = safeDecode(match[1]!);
+    const channelId = safeDecode(match[2]!);
+    const regionParam = url.searchParams.get("region");
+    if (regionParam !== null && !isRegionId(regionParam)) {
+      return apiError(400, `Invalid region. Supported regions: ${formatRegionList()}`);
+    }
+    const result = await probeChannel(env, playlistId, channelId, regionParam);
+    if (!result.ok) {
+      return apiError(result.status, result.error, result.attempts ? { attempts: result.attempts } : {});
+    }
+    return safeJson({ ok: true, ...result.data });
+  }
+
+  // PATCH /api/channels/:id
+  match = /^\/api\/channels\/([^/]+)$/.exec(path);
+  if (match) {
+    if (method !== "PATCH") return apiError(405, "Method not allowed");
+    return await updateChannel(request, env, safeDecode(match[1]!));
+  }
+
+  return apiError(404, "API route not found");
+}
+
+// ---------------------------------------------------------------------------
+// Playlist handlers
+// ---------------------------------------------------------------------------
+
+async function createPlaylist(request: Request, env: Env): Promise<Response> {
+  const body = await readJsonObject(request);
+
+  const urlRaw = typeof body.url === "string" ? body.url.trim() : "";
+  const contentRaw = typeof body.content === "string" ? body.content : "";
+  const hasUrl = urlRaw.length > 0;
+  const hasContent = contentRaw.trim().length > 0;
+  if (hasUrl === hasContent) {
+    throw new ApiProblem(400, "Provide either a playlist URL (url) or pasted M3U content (content), not both.");
+  }
+
+  const region = body.region === undefined || body.region === "" ? DEFAULT_REGION : parseRegionField(body.region);
+  const fallbacks = parseFallbackField(body.fallbackRegions, region);
+  const explicitName = parseNameField(body.name, { required: false });
+  const userAgent = parseUserAgentField(body.userAgent);
+  const referer = parseRefererField(body.referer);
+
+  let loaded: LoadedPlaylist;
+  let sourceUrl: string | null = null;
+  let sourceText: string | null = null;
+  let name = explicitName;
+
+  if (hasUrl) {
+    sourceUrl = parseSourceUrlField(body.url);
+    if (!name) name = suggestPlaylistName(sourceUrl);
+    loaded = await loadFromUrl(env, sourceUrl, region, fallbacks, userAgent ?? null, referer ?? null);
+  } else {
+    sourceText = contentRaw;
+    if (!name) name = suggestNameFromContent(contentRaw);
+    loaded = loadFromText(env, contentRaw);
+  }
+
+  const id = newId("p");
+  const feedKey = newFeedKey();
+  const now = nowIso();
+  await env.DB.prepare(
+    `INSERT INTO playlists
+      (id, name, feed_key, source_type, source_url, source_text, region, fallback_regions, user_agent, referer,
+       channel_count, created_at, updated_at, last_refreshed_at, last_error, last_egress_region, last_egress_colo)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?)`,
+  )
+    .bind(
+      id,
+      name!,
+      feedKey,
+      hasUrl ? "url" : "text",
+      sourceUrl,
+      sourceText,
+      region,
+      JSON.stringify(fallbacks),
+      userAgent ?? null,
+      referer ?? null,
+      now,
+      now,
+      loaded.egress?.region ?? null,
+      loaded.egress?.colo || null,
+    )
+    .run();
+
+  let imported = 0;
+  try {
+    imported = await insertParsedChannels(env.DB, id, loaded.channels);
+    const doneAt = nowIso();
+    await env.DB.prepare(
+      `UPDATE playlists
+       SET channel_count = ?, last_refreshed_at = ?, updated_at = ?, last_error = NULL,
+           last_egress_region = ?, last_egress_colo = ?
+       WHERE id = ?`,
+    )
+      .bind(imported, doneAt, doneAt, loaded.egress?.region ?? null, loaded.egress?.colo || null, id)
+      .run();
+  } catch (error) {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM channels WHERE playlist_id = ?").bind(id),
+      env.DB.prepare("DELETE FROM playlists WHERE id = ?").bind(id),
+    ]);
+    throw error;
+  }
+
+  const row = await getPlaylist(env.DB, id);
+  return safeJson(
+    {
+      playlist: playlistToJson(row!),
+      imported,
+      skipped: loaded.skipped,
+      egress: loaded.egress
+        ? { region: loaded.egress.region, colo: loaded.egress.colo, durationMs: loaded.egress.durationMs }
+        : null,
+      attempts: loaded.egress?.attempts ?? [],
+    },
+    { status: 201 },
+  );
+}
+
+async function getPlaylistDetail(env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  const groups = await getGroups(env.DB, playlistId);
+  return safeJson({ playlist: playlistToJson(row), groups });
+}
+
+async function getPlaylistChannels(env: Env, playlistId: string, url: URL): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  const playlistRegion = normalizePlaylistRegion(row);
+
+  const rawSearch = url.searchParams.get("search") ?? "";
+  if (new TextEncoder().encode(rawSearch).byteLength > 45) {
+    return apiError(400, "Search query is too long (max 45 bytes)");
+  }
+  const search = truncateUtf8(rawSearch.trim(), 45);
+  const group = (url.searchParams.get("group") ?? "").slice(0, 160);
+  const limit = parseIntParam(url.searchParams.get("limit"), CHANNEL_PAGE_LIMIT, 1, MAX_CHANNEL_PAGE_LIMIT);
+  const offset = parseIntParam(url.searchParams.get("offset"), 0, 0, 10_000_000);
+
+  const page = await getChannelPage(env.DB, playlistId, { search, group, limit, offset });
+  return safeJson({
+    items: page.items.map((channel) => channelToJson(channel, playlistRegion)),
+    total: page.total,
+    limit: page.limit,
+    offset: page.offset,
+    playlistRegion,
+  });
+}
+
+async function updatePlaylist(request: Request, env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  const body = await readJsonObject(request);
+
+  const currentRegion = normalizePlaylistRegion(row);
+  let changed = false;
+
+  let name = row.name;
+  if (body.name !== undefined) {
+    name = parseNameField(body.name, { required: true })!;
+    changed = true;
+  }
+
+  let region: RegionId = currentRegion;
+  if (body.region !== undefined) {
+    region = parseRegionField(body.region);
+    if (region !== currentRegion) changed = true;
+  }
+
+  const currentFallbacks = parseStoredFallbacks(row.fallback_regions, currentRegion);
+  let fallbacks = parseStoredFallbacks(row.fallback_regions, region);
+  if (body.fallbackRegions !== undefined) {
+    fallbacks = parseFallbackField(body.fallbackRegions ?? [], region);
+    changed = true;
+  }
+
+  let userAgent = row.user_agent;
+  if (body.userAgent !== undefined) {
+    userAgent = parseUserAgentField(body.userAgent) ?? null;
+    changed = true;
+  }
+
+  let referer = row.referer;
+  if (body.referer !== undefined) {
+    referer = parseRefererField(body.referer) ?? null;
+    changed = true;
+  }
+
+  if (!changed) throw new ApiProblem(400, "No changes provided");
+
+  const routingChanged =
+    region !== currentRegion || JSON.stringify(fallbacks) !== JSON.stringify(currentFallbacks);
+  const doneAt = nowIso();
+  await env.DB.prepare(
+    `UPDATE playlists
+     SET name = ?, region = ?, fallback_regions = ?, user_agent = ?, referer = ?, updated_at = ?,
+         last_egress_region = CASE WHEN ? THEN NULL ELSE last_egress_region END,
+         last_egress_colo = CASE WHEN ? THEN NULL ELSE last_egress_colo END
+     WHERE id = ?`,
+  )
+    .bind(name, region, JSON.stringify(fallbacks), userAgent, referer, doneAt, routingChanged ? 1 : 0, routingChanged ? 1 : 0, playlistId)
+    .run();
+
+  const updated = await getPlaylist(env.DB, playlistId);
+  return safeJson({ playlist: playlistToJson(updated!) });
+}
+
+async function rotateFeedKey(env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  const feedKey = newFeedKey();
+  await env.DB.prepare("UPDATE playlists SET feed_key = ?, updated_at = ? WHERE id = ?")
+    .bind(feedKey, nowIso(), playlistId)
+    .run();
+  const updated = await getPlaylist(env.DB, playlistId);
+  return safeJson({ playlist: playlistToJson(updated!), rotated: true });
+}
+
+async function deletePlaylist(env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM channels WHERE playlist_id = ?").bind(playlistId),
+    env.DB.prepare("DELETE FROM playlists WHERE id = ?").bind(playlistId),
+  ]);
+  return safeJson({ ok: true, id: playlistId });
+}
+
+async function refreshPlaylist(env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+
+  const region = normalizePlaylistRegion(row);
+  const fallbacks = parseStoredFallbacks(row.fallback_regions, region);
+
+  let loaded: LoadedPlaylist;
+  try {
+    if (row.source_type === "url") {
+      if (!row.source_url) throw new ApiProblem(422, "Playlist has no source URL to refresh");
+      loaded = await loadFromUrl(env, row.source_url, region, fallbacks, row.user_agent, row.referer);
+    } else {
+      if (!row.source_text) throw new ApiProblem(422, "Playlist has no stored M3U content to refresh");
+      loaded = loadFromText(env, row.source_text);
+    }
+  } catch (error) {
+    const problem =
+      error instanceof ApiProblem ? error : new ApiProblem(502, error instanceof Error ? error.message : "Refresh failed");
+    await env.DB.prepare("UPDATE playlists SET last_error = ?, updated_at = ? WHERE id = ?")
+      .bind(problem.message, nowIso(), playlistId)
+      .run();
+    const updated = await getPlaylist(env.DB, playlistId);
+    return apiError(problem.status, problem.message, {
+      ...problem.extra,
+      playlist: updated ? playlistToJson(updated) : undefined,
+    });
+  }
+
+  const now = nowIso();
+  await env.DB.prepare("DELETE FROM channels WHERE playlist_id = ?").bind(playlistId).run();
+  let imported = 0;
+  try {
+    imported = await insertParsedChannels(env.DB, playlistId, loaded.channels);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to store channels";
+    await env.DB.prepare("UPDATE playlists SET last_error = ?, updated_at = ? WHERE id = ?")
+      .bind(message, nowIso(), playlistId)
+      .run();
+    throw error;
+  }
+
+  await env.DB.prepare(
+    `UPDATE playlists
+     SET channel_count = ?, last_refreshed_at = ?, updated_at = ?, last_error = NULL,
+         last_egress_region = ?, last_egress_colo = ?
+     WHERE id = ?`,
+  )
+    .bind(imported, now, now, loaded.egress?.region ?? null, loaded.egress?.colo || null, playlistId)
+    .run();
+
+  const updated = await getPlaylist(env.DB, playlistId);
+  return safeJson({
+    playlist: playlistToJson(updated!),
+    imported,
+    skipped: loaded.skipped,
+    egress: loaded.egress
+      ? { region: loaded.egress.region, colo: loaded.egress.colo, durationMs: loaded.egress.durationMs }
+      : null,
+    attempts: loaded.egress?.attempts ?? [],
+  });
+}
+
+async function updateChannel(request: Request, env: Env, channelId: string): Promise<Response> {
+  const row = await getChannelById(env.DB, channelId);
+  if (!row) return apiError(404, "Channel not found");
+  const body = await readJsonObject(request);
+  if (!("region" in body)) throw new ApiProblem(400, "Provide a region id or null to clear the override");
+
+  let override: RegionId | null;
+  if (body.region === null || body.region === "") {
+    override = null;
+  } else {
+    override = parseRegionField(body.region);
+  }
+
+  await env.DB.prepare("UPDATE channels SET region_override = ? WHERE id = ?").bind(override, channelId).run();
+  const playlistRegion = normalizePlaylistRegion({ region: row.playlist_region });
+  const updatedRow: ChannelRow = { ...row, region_override: override };
+  return safeJson({ channel: channelToJson(updatedRow, playlistRegion) });
+}

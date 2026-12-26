@@ -1,0 +1,746 @@
+import { env } from "cloudflare:workers";
+import { SELF } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import { ensureSchema } from "../src/db";
+import type { Env } from "../src/env";
+import { toBase64Url } from "../src/http";
+import { TEST_PASSWORD, UPSTREAM_ORIGIN } from "./constants";
+
+const testEnv = env as unknown as Env;
+const ORIGIN = "https://vantage.test";
+const DEFAULT_UA = "VLC/3.0.20 LibVLC/3.0.20";
+
+let cookie = "";
+
+function workerFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  return SELF.fetch(`${ORIGIN}${path}`, init);
+}
+
+async function loginAsAdmin(password = TEST_PASSWORD): Promise<string> {
+  const res = await workerFetch("/api/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  expect(res.status).toBe(200);
+  const setCookie = res.headers.get("set-cookie");
+  expect(setCookie).toBeTruthy();
+  return setCookie!.split(";")[0]!;
+}
+
+interface ApiResult<T = any> {
+  res: Response;
+  data: T;
+  text: string;
+}
+
+async function apiJson<T = any>(path: string, init: RequestInit = {}, useCookie = true): Promise<ApiResult<T>> {
+  const headers = new Headers(init.headers);
+  if (useCookie && cookie) headers.set("cookie", cookie);
+  if (init.body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
+  const res = await workerFetch(path, { ...init, headers });
+  const text = await res.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  return { res, data, text };
+}
+
+async function upstreamLog(path: string): Promise<Array<{ method: string; url: string; path: string; headers: Record<string, string> }>> {
+  const res = await fetch(`${UPSTREAM_ORIGIN}/__requests?path=${encodeURIComponent(path)}`);
+  return (await res.json()) as Array<{ method: string; url: string; path: string; headers: Record<string, string> }>;
+}
+
+async function resetUpstream(): Promise<void> {
+  await fetch(`${UPSTREAM_ORIGIN}/__reset`, { method: "POST" });
+}
+
+async function createUrlPlaylist(
+  url: string,
+  region: string,
+  extra: Record<string, unknown> = {},
+): Promise<ApiResult> {
+  return await apiJson("/api/playlists", {
+    method: "POST",
+    body: JSON.stringify({ url, region, ...extra }),
+  });
+}
+
+async function createTextPlaylist(
+  content: string,
+  region: string,
+  extra: Record<string, unknown> = {},
+): Promise<ApiResult> {
+  return await apiJson("/api/playlists", {
+    method: "POST",
+    body: JSON.stringify({ content, region, ...extra }),
+  });
+}
+
+async function getChannels(playlistId: string, query = ""): Promise<ApiResult> {
+  return await apiJson(`/api/playlists/${playlistId}/channels?limit=200&offset=0${query}`);
+}
+
+function decodeTarget(proxyUrl: string): string {
+  const encoded = new URL(proxyUrl).searchParams.get("u")!;
+  const padded = encoded.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (encoded.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function extractProxyUrls(text: string): string[] {
+  return Array.from(text.matchAll(/https:\/\/vantage\.test\/f\/[^\s"]+/g), (match) => match[0]);
+}
+
+async function fetchFeed(pathAndQuery: string, init: RequestInit = {}): Promise<Response> {
+  // Accept either a worker-relative path or an absolute https://vantage.test URL
+  // extracted from a rewritten manifest.
+  const target = pathAndQuery.startsWith(`${ORIGIN}/`) ? pathAndQuery : `${ORIGIN}${pathAndQuery}`;
+  return await SELF.fetch(target, init);
+}
+
+beforeEach(async () => {
+  await ensureSchema(testEnv.DB);
+  await testEnv.DB.batch([
+    testEnv.DB.prepare("DELETE FROM channels"),
+    testEnv.DB.prepare("DELETE FROM playlists"),
+  ]);
+  await resetUpstream();
+  cookie = await loginAsAdmin();
+});
+
+describe("authentication gate", () => {
+  it("hides dashboard, assets and API behind the admin session", async () => {
+    const root = await workerFetch("/", { redirect: "manual" });
+    expect(root.status).toBe(302);
+    expect(root.headers.get("location")).toBe("/login");
+
+    const asset = await workerFetch("/app.js", { redirect: "manual" });
+    expect(asset.status).toBe(302);
+    expect(asset.headers.get("location")).toBe("/login");
+
+    const loginPage = await workerFetch("/login");
+    expect(loginPage.status).toBe(200);
+    const loginHtml = await loginPage.text();
+    expect(loginHtml).toContain("<h1>Sign in</h1>");
+    expect(loginHtml).toContain('id="login-form"');
+    // The public sign-in page must not reveal what the application is for.
+    expect(loginHtml).not.toMatch(/iptv|relay|stream|playlist|m3u|proxy/i);
+
+    const configUnauthorized = await apiJson("/api/config", {}, false);
+    expect(configUnauthorized.res.status).toBe(401);
+    expect(configUnauthorized.data.error).toMatch(/Authentication required/i);
+
+    const playlistsUnauthorized = await apiJson("/api/playlists", {}, false);
+    expect(playlistsUnauthorized.res.status).toBe(401);
+
+    const badLogin = await apiJson(
+      "/api/auth/login",
+      { method: "POST", body: JSON.stringify({ password: "wrong-password" }) },
+      false,
+    );
+    expect(badLogin.res.status).toBe(401);
+    expect(badLogin.data.error).toBe("Incorrect password.");
+    expect(badLogin.res.headers.get("set-cookie")).toBeNull();
+
+    // With the session cookie, assets/API work and /login redirects home.
+    const index = await apiJson("/", {}, true);
+    expect(index.res.status).toBe(200);
+    expect(index.text).toContain("<title>Vantage</title>");
+    expect(index.text).not.toContain("IPTV RELAY");
+
+    const appJs = await apiJson("/app.js", {}, true);
+    expect(appJs.res.status).toBe(200);
+    expect(appJs.text).toContain("startPlayback");
+
+    const config = await apiJson("/api/config");
+    expect(config.res.status).toBe(200);
+    const regionIds = config.data.regions.map((region: any) => region.id);
+    expect(regionIds).toEqual(expect.arrayContaining(["jp", "kr", "apac-ne", "weur", "auto"]));
+    expect(config.data.presets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "jp", region: "jp", url: "https://iptv-org.github.io/iptv/countries/jp.m3u" }),
+        expect.objectContaining({ id: "kr", region: "kr", url: "https://iptv-org.github.io/iptv/countries/kr.m3u" }),
+      ]),
+    );
+
+    const loginWhileAuthed = await workerFetch("/login", { headers: { cookie }, redirect: "manual" });
+    expect(loginWhileAuthed.status).toBe(302);
+    expect(loginWhileAuthed.headers.get("location")).toBe("/");
+
+    const session = await apiJson("/api/auth/session");
+    expect(session.data).toEqual({ configured: true, authenticated: true });
+
+    const tampered = cookie.slice(0, -2) + (cookie.endsWith("AA") ? "BB" : "AA");
+    const tamperedConfig = await apiJson("/api/config", { headers: { cookie: tampered } }, false);
+    expect(tamperedConfig.res.status).toBe(401);
+  });
+
+  it("clears the session cookie on logout", async () => {
+    const res = await workerFetch("/api/auth/logout", { method: "POST", headers: { cookie } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
+  });
+});
+
+describe("playlist ingestion + targeted regions", () => {
+  it("ingests the Japanese test playlist through the JP pool and exposes parsed channels", async () => {
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Japan Test" });
+    expect(created.res.status).toBe(201);
+    expect(created.data.imported).toBe(6);
+    expect(created.data.skipped).toBe(0);
+    expect(created.data.egress.region).toBe("jp");
+    expect(created.data.egress.colo).toBe("NRT");
+    expect(created.data.playlist.feedKey).toMatch(/^fk_[A-Za-z0-9_-]{40,}$/);
+    expect(created.data.playlist.lastEgressRegion).toBe("jp");
+    expect(created.data.playlist.channelCount).toBe(6);
+    expect(created.data.attempts).toEqual([expect.objectContaining({ region: "jp", ok: true })]);
+
+    const feedKey = created.data.playlist.feedKey as string;
+    const id = created.data.playlist.id as string;
+
+    const playlistReq = await upstreamLog("/playlist.m3u");
+    expect(playlistReq).toHaveLength(1);
+    expect(playlistReq[0]!.headers["user-agent"]).toBe(DEFAULT_UA);
+
+    const list = await apiJson("/api/playlists");
+    expect(list.data.playlists).toHaveLength(1);
+    expect(list.data.playlists[0].feedKey).toBe(feedKey);
+
+    const detail = await apiJson(`/api/playlists/${id}`);
+    expect(detail.res.status).toBe(200);
+    expect(detail.data.groups).toEqual([
+      { name: "News", count: 4 },
+      { name: "Radio", count: 1 },
+      { name: "Sports", count: 1 },
+    ]);
+
+    const all = await getChannels(id);
+    expect(all.res.status).toBe(200);
+    expect(all.data.total).toBe(6);
+    expect(all.data.items.map((c: any) => c.name)).toEqual([
+      "News One",
+      "Sports Center",
+      "News Two",
+      "Radio Live",
+      "No Ext Live",
+      "Raw HLS",
+    ]);
+    expect(all.data.items[0]).toMatchObject({
+      groupTitle: "News",
+      tvgId: "news",
+      tvgName: "News One",
+      effectiveRegion: "jp",
+      regionOverride: null,
+    });
+
+    const search = await getChannels(id, "&search=news");
+    expect(search.data.total).toBe(2);
+    expect(search.data.items.map((c: any) => c.name)).toEqual(["News One", "News Two"]);
+
+    const grouped = await getChannels(id, `&group=${encodeURIComponent("Sports")}`);
+    expect(grouped.data.total).toBe(1);
+    expect(grouped.data.items[0].name).toBe("Sports Center");
+
+    const paged = await apiJson(`/api/playlists/${id}/channels?limit=2&offset=2`);
+    expect(paged.data.items.map((c: any) => c.name)).toEqual(["News Two", "Radio Live"]);
+    expect(paged.data.total).toBe(6);
+    expect(paged.data.limit).toBe(2);
+    expect(paged.data.offset).toBe(2);
+  });
+
+  it("probes all relay types and builds a verified South Korean relay from the apac-ne pool", async () => {
+    const jp = await apiJson("/api/regions/probe?region=jp");
+    expect(jp.res.status).toBe(200);
+    expect(jp.data).toMatchObject({ ok: true, region: "jp", colo: "NRT", country: "JP", hint: "apac-ne" });
+    expect(jp.data.node).toMatch(/^vantage-egress:pool:apac-ne:\d+$/);
+    expect(jp.data.poolSize).toBeGreaterThanOrEqual(1);
+
+    // The fake trace places the first two apac-ne shards in Japan (NRT); KR
+    // must skip those and keep creating shards until shard 2 lands in ICN.
+    const kr = await apiJson("/api/regions/probe?region=kr");
+    expect(kr.res.status).toBe(200);
+    expect(kr.data).toMatchObject({ ok: true, region: "kr", colo: "ICN", country: "KR", hint: "apac-ne" });
+    expect(kr.data.node).toMatch(/:2$/);
+    expect(kr.data.poolSize).toBeGreaterThanOrEqual(3);
+
+    const auto = await apiJson("/api/regions/probe?region=auto");
+    expect(auto.data).toMatchObject({ region: "auto", colo: "AMS", country: "NL", node: "edge", hint: null });
+
+    const weur = await apiJson("/api/regions/probe?region=weur");
+    expect(weur.data).toMatchObject({ region: "weur", colo: "AMS", country: "NL", node: "vantage-egress:v1:weur" });
+
+    const apacNe = await apiJson("/api/regions/probe?region=apac-ne");
+    expect(apacNe.data).toMatchObject({ region: "apac-ne", colo: "ICN", country: "KR" });
+
+    const invalid = await apiJson("/api/regions/probe?region=mars");
+    expect(invalid.res.status).toBe(400);
+
+    // Creating a playlist in KR reuses the verified ICN node.
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "kr", { name: "Korea Test" });
+    expect(created.res.status).toBe(201);
+    expect(created.data.egress).toMatchObject({ region: "kr", colo: "ICN" });
+    const feedKey = created.data.playlist.feedKey as string;
+    const channels = await getChannels(created.data.playlist.id);
+    const news = channels.data.items[0];
+    const stream = await fetchFeed(`/f/${feedKey}/s/${news.id}?region=kr`);
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get("x-proxy-region")).toBe("kr");
+    expect(stream.headers.get("x-egress-cola")).toBe("ICN");
+    const body = await stream.text();
+    expect(body).toContain(`/f/${feedKey}/r/${news.id}?`);
+    expect(body).toContain("r=kr");
+    expect(body).not.toContain("r=jp");
+  });
+});
+
+describe("player feed + relay security", () => {
+  it("publishes a protected M3U feed that works without the admin cookie and fails closed on bad keys", async () => {
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Feed Test" });
+    const { feedKey, id } = created.data.playlist;
+    expect(typeof feedKey).toBe("string");
+
+    // No admin cookie: feed URL is authenticated by its unguessable key.
+    const feed = await fetchFeed(`/f/${feedKey}/playlist.m3u`);
+    expect(feed.status).toBe(200);
+    expect(feed.headers.get("access-control-allow-origin")).toBe("*");
+    expect(feed.headers.get("cache-control")).toBe("no-store");
+    expect(feed.headers.get("content-type")).toContain("mpegurl");
+    const body = await feed.text();
+    expect(body.startsWith("#EXTM3U\n")).toBe(true);
+    expect(body).toContain("News One");
+    expect(body).toContain(`https://vantage.test/f/${feedKey}/s/`);
+    expect(body).toContain("?region=jp");
+    const streamLines = body.split("\n").filter((line) => line.startsWith("http"));
+    expect(streamLines).toHaveLength(6);
+    for (const line of streamLines) {
+      expect(line.startsWith(`${ORIGIN}/f/${feedKey}/s/`)).toBe(true);
+      expect(line).not.toContain(UPSTREAM_ORIGIN);
+    }
+    expect(body).not.toContain("/api/");
+
+    const channels = await getChannels(id);
+    for (const channel of channels.data.items) {
+      expect(body).toContain(`/f/${feedKey}/s/${channel.id}?region=jp`);
+    }
+
+    // Region override forces every stream through the chosen region.
+    const forced = await fetchFeed(`/f/${feedKey}/playlist.m3u?region=kr`);
+    expect(forced.status).toBe(200);
+    const forcedBody = await forced.text();
+    for (const channel of channels.data.items) {
+      expect(forcedBody).toContain(`/f/${feedKey}/s/${channel.id}?region=kr`);
+    }
+
+    // Extensionless feed path and HEAD both work.
+    const noExt = await fetchFeed(`/f/${feedKey}/playlist`);
+    expect(noExt.status).toBe(200);
+    const head = await fetchFeed(`/f/${feedKey}/playlist.m3u`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("x-channel-count")).toBe("6");
+    expect(await head.text()).toBe("");
+
+    const badRegion = await fetchFeed(`/f/${feedKey}/playlist.m3u?region=mars`);
+    expect(badRegion.status).toBe(400);
+
+    const wrongKey = await fetchFeed(`/f/fk_${"A".repeat(43)}/playlist.m3u`);
+    expect(wrongKey.status).toBe(404);
+    expect(wrongKey.headers.get("access-control-allow-origin")).toBe("*");
+    const missing = await fetchFeed("/f/nope/playlist.m3u");
+    expect(missing.status).toBe(404);
+
+    // A feed key never unlocks the admin API.
+    const apiWithFeed = await apiJson("/api/playlists", { headers: { authorization: `Bearer ${feedKey}` } }, false);
+    expect(apiWithFeed.res.status).toBe(401);
+  });
+
+  it("rewrites HLS master/media playlists, proxies signed keys and segments, and enforces signatures", async () => {
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Relay Test" });
+    const { feedKey, id } = created.data.playlist;
+    const channels = (await getChannels(id)).data.items as any[];
+    const byName = (name: string) => channels.find((channel) => channel.name === name);
+    const news = byName("News One");
+
+    // ---- Master playlist ----
+    const masterRes = await fetchFeed(`/f/${feedKey}/s/${news.id}?region=jp`);
+    expect(masterRes.status).toBe(200);
+    expect(masterRes.headers.get("content-type")).toContain("mpegurl");
+    expect(masterRes.headers.get("cache-control")).toBe("no-store");
+    expect(masterRes.headers.get("access-control-allow-origin")).toBe("*");
+    expect(masterRes.headers.get("x-proxy-region")).toBe("jp");
+    expect(masterRes.headers.get("x-stream-kind")).toBe("hls");
+    const master = await masterRes.text();
+    expect(master).toContain("#EXT-X-MEDIA:TYPE=AUDIO");
+    expect(master).not.toContain("chunks/720p.m3u8");
+    expect(master).not.toContain(UPSTREAM_ORIGIN);
+    const masterUrls = extractProxyUrls(master);
+    expect(masterUrls).toHaveLength(3);
+    expect(masterUrls.map(decodeTarget)).toEqual([
+      `${UPSTREAM_ORIGIN}/live/audio/en.m3u8`,
+      `${UPSTREAM_ORIGIN}/live/chunks/720p.m3u8`,
+      `${UPSTREAM_ORIGIN}/live/chunks/480p.m3u8?x=1&y=2`,
+    ]);
+    for (const url of masterUrls) {
+      const parsed = new URL(url);
+      expect(parsed.pathname).toBe(`/f/${feedKey}/r/${news.id}`);
+      expect(parsed.searchParams.get("r")).toBe("jp");
+      expect(parsed.searchParams.get("sig")).toBeTruthy();
+    }
+
+    // ---- Media playlist via signed variant URL ----
+    const variantRes = await fetchFeed(masterUrls[1]!);
+    expect(variantRes.status).toBe(200);
+    expect(variantRes.headers.get("x-proxy-region")).toBe("jp");
+    const variant = await variantRes.text();
+    expect(variant).toContain("#EXT-X-KEY:METHOD=NONE");
+    expect(variant).not.toContain('URI="init.mp4"');
+    const variantUrls = extractProxyUrls(variant);
+    expect(variantUrls).toHaveLength(4);
+    expect(variantUrls.map(decodeTarget)).toEqual([
+      `${UPSTREAM_ORIGIN}/live/chunks/init.mp4`,
+      `${UPSTREAM_ORIGIN}/keys/k.bin`,
+      `${UPSTREAM_ORIGIN}/live/chunks/seg000.ts`,
+      `${UPSTREAM_ORIGIN}/live/chunks/seg001.ts?token=xyz`,
+    ]);
+    const [initUrl, keyUrl, seg0Url, seg1Url] = variantUrls as [string, string, string, string];
+
+    // ---- Key, init map, full segment, range segment ----
+    const keyRes = await fetchFeed(keyUrl);
+    expect(keyRes.status).toBe(200);
+    expect(await keyRes.text()).toBe("0123456789abcdef");
+    expect(keyRes.headers.get("access-control-allow-origin")).toBe("*");
+
+    const initRes = await fetchFeed(initUrl);
+    expect(initRes.status).toBe(200);
+    expect(await initRes.text()).toBe("INITMAP-0123456789");
+
+    const segRes = await fetchFeed(seg0Url);
+    expect(segRes.status).toBe(200);
+    expect(segRes.headers.get("content-type")).toBe("video/mp2t");
+    expect(segRes.headers.get("x-stream-kind")).toBe("mpegts");
+    const segBytes = new Uint8Array(await segRes.arrayBuffer());
+    expect(segBytes.byteLength).toBe(188 * 4);
+    expect(new TextDecoder().decode(segBytes.slice(4, 10))).toBe("SEG000");
+
+    const rangeRes = await fetchFeed(seg1Url, { headers: { Range: "bytes=0-187" } });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("content-range")).toBe("bytes 0-187/752");
+    expect(rangeRes.headers.get("content-length")).toBe("188");
+    expect((await rangeRes.arrayBuffer()).byteLength).toBe(188);
+    const segLog = await upstreamLog("/live/chunks/seg001.ts");
+    expect(segLog[0]!.headers["range"]).toBe("bytes=0-187");
+    expect(segLog[0]!.headers["user-agent"]).toBe(DEFAULT_UA);
+    expect(segLog[0]!.headers["referer"]).toBeUndefined();
+
+    // ---- Signature / feed key / target enforcement ----
+    const tamperedSig = seg0Url.replace(/sig=([^&]+)/, (_m, sig: string) => `sig=${sig.slice(0, -1)}${sig.endsWith("A") ? "B" : "A"}`);
+    expect((await fetchFeed(tamperedSig)).status).toBe(403);
+    const parsedSeg = new URL(seg0Url);
+    const realTarget = parsedSeg.searchParams.get("u")!;
+    const otherTarget = toBase64Url(new TextEncoder().encode(`${UPSTREAM_ORIGIN}/live/chunks/seg480.ts`));
+    parsedSeg.searchParams.set("u", otherTarget);
+    const swappedTarget = `${parsedSeg.pathname}?${parsedSeg.searchParams.toString()}`;
+    expect((await fetchFeed(swappedTarget)).status).toBe(403);
+    expect(otherTarget).not.toBe(realTarget);
+    const noSig = `${parsedSeg.pathname}?r=jp&u=${realTarget}`;
+    expect((await fetchFeed(noSig)).status).toBe(400);
+    const wrongFeed = seg0Url.replace(feedKey, `fk_${"B".repeat(43)}`);
+    expect((await fetchFeed(wrongFeed)).status).toBe(404);
+    const badRegion = seg0Url.replace("r=jp", "r=mars");
+    expect((await fetchFeed(badRegion)).status).toBe(400);
+
+    // OPTIONS preflight is open and CORS-friendly.
+    const preflight = await workerFetch(`/f/${feedKey}/s/${news.id}`, { method: "OPTIONS" });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+    expect(preflight.headers.get("access-control-allow-methods")).toContain("GET");
+  });
+
+  it("forwards channel/playlist headers, range requests and sniffs ambiguous streams", async () => {
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Headers Test" });
+    const { feedKey, id } = created.data.playlist;
+    const channels = (await getChannels(id)).data.items as any[];
+    const byName = (name: string) => channels.find((channel) => channel.name === name);
+
+    // Channel-level #EXTVLCOPT headers override playlist defaults.
+    const sports = byName("Sports Center");
+    const sportsRes = await fetchFeed(`/f/${feedKey}/s/${sports.id}?region=jp`);
+    expect(sportsRes.status).toBe(200);
+    expect(sportsRes.headers.get("content-type")).toBe("video/mp2t");
+    expect(sportsRes.headers.get("x-stream-kind")).toBe("mpegts");
+    expect(new TextDecoder().decode(await sportsRes.arrayBuffer())).toContain("LIVETS");
+    const streamLog = await upstreamLog("/live/stream.ts");
+    expect(streamLog[0]!.headers["user-agent"]).toBe("ChannelUA/2.0");
+    expect(streamLog[0]!.headers["referer"]).toBe("https://channel.example/ref");
+
+    const sportsRange = await fetchFeed(`/f/${feedKey}/s/${sports.id}?region=jp`, { headers: { Range: "bytes=4-9" } });
+    expect(sportsRange.status).toBe(206);
+    expect(sportsRange.headers.get("content-range")).toBe("bytes 4-9/752");
+    expect(await sportsRange.text()).toBe("LIVETS");
+
+    // Playlist-level headers apply when the channel has none.
+    const withHeaders = await createTextPlaylist(
+      `#EXTM3U\n#EXTINF:-1,Plain Stream\n${UPSTREAM_ORIGIN}/live/stream.ts\n`,
+      "weur",
+      { name: "Playlist Headers", userAgent: "PlaylistUA/9.0", referer: "https://playlist.example/ref" },
+    );
+    expect(withHeaders.res.status).toBe(201);
+    await resetUpstream();
+    const hc = (await getChannels(withHeaders.data.playlist.id)).data.items[0];
+    const hRes = await fetchFeed(`/f/${withHeaders.data.playlist.feedKey}/s/${hc.id}?region=weur`);
+    expect(hRes.status).toBe(200);
+    const hLog = await upstreamLog("/live/stream.ts");
+    expect(hLog).toHaveLength(1);
+    expect(hLog[0]!.headers["user-agent"]).toBe("PlaylistUA/9.0");
+    expect(hLog[0]!.headers["referer"]).toBe("https://playlist.example/ref");
+
+    // Ambiguous content-type + no extension: binary TS stream is sniffed and passed through.
+    const noExt = byName("No Ext Live");
+    const noExtRes = await fetchFeed(`/f/${feedKey}/s/${noExt.id}?region=jp`);
+    expect(noExtRes.status).toBe(200);
+    // Octet-stream with no extension and no manifest prefix is ambiguous; the
+    // web player tries MPEG-TS then native playback for "unknown" streams.
+    expect(noExtRes.headers.get("x-stream-kind")).toBe("unknown");
+    const noExtBytes = new Uint8Array(await noExtRes.arrayBuffer());
+    expect(noExtBytes.byteLength).toBe(752);
+    expect(new TextDecoder().decode(noExtBytes.slice(4, 9))).toBe("NOEXT");
+
+    // Ambiguous content-type + no extension: HLS manifest body is sniffed and rewritten.
+    const rawHls = byName("Raw HLS");
+    const rawRes = await fetchFeed(`/f/${feedKey}/s/${rawHls.id}?region=jp`);
+    expect(rawRes.status).toBe(200);
+    expect(rawRes.headers.get("x-stream-kind")).toBe("hls");
+    const rawBody = await rawRes.text();
+    const rawUrls = extractProxyUrls(rawBody);
+    expect(rawUrls).toHaveLength(1);
+    expect(decodeTarget(rawUrls[0]!)).toBe(`${UPSTREAM_ORIGIN}/live/seg-raw.ts`);
+    const rawSegRes = await fetchFeed(rawUrls[0]!);
+    expect(rawSegRes.status).toBe(200);
+    expect(new TextDecoder().decode((await rawSegRes.arrayBuffer()).slice(4, 10))).toBe("SEGRAW");
+
+    // Redirected channel: relative manifest URLs resolve against the final URL.
+    const newsTwo = byName("News Two");
+    const redirectRes = await fetchFeed(`/f/${feedKey}/s/${newsTwo.id}?region=jp`);
+    expect(redirectRes.status).toBe(200);
+    const redirectUrls = extractProxyUrls(await redirectRes.text());
+    expect(redirectUrls.map(decodeTarget)).toEqual([
+      `${UPSTREAM_ORIGIN}/live/audio/en.m3u8`,
+      `${UPSTREAM_ORIGIN}/live/chunks/720p.m3u8`,
+      `${UPSTREAM_ORIGIN}/live/chunks/480p.m3u8?x=1&y=2`,
+    ]);
+    expect((await upstreamLog("/live/redirect")).length).toBe(1);
+    expect((await upstreamLog("/live/master.m3u8")).length).toBe(1);
+
+    // Direct audio stream + probe metadata used by the built-in player.
+    const radio = byName("Radio Live");
+    const radioProbe = await apiJson(`/api/playlists/${id}/channels/${radio.id}/probe?region=jp`);
+    expect(radioProbe.res.status).toBe(200);
+    expect(radioProbe.data).toMatchObject({ ok: true, kind: "audio", region: "jp", colo: "NRT" });
+    const radioRes = await fetchFeed(`/f/${feedKey}/s/${radio.id}?region=jp`);
+    expect(radioRes.status).toBe(200);
+    expect(radioRes.headers.get("x-stream-kind")).toBe("audio");
+    expect(radioRes.headers.get("content-type")).toBe("audio/mpeg");
+    expect((await radioRes.arrayBuffer()).byteLength).toBe(512);
+
+    // HLS probe metadata.
+    const newsProbe = await apiJson(`/api/playlists/${id}/channels/${newsTwo.id}/probe?region=jp`);
+    expect(newsProbe.data).toMatchObject({ ok: true, kind: "hls", region: "jp" });
+  });
+});
+
+describe("failover, refresh and playlist lifecycle", () => {
+  it("fails over to the next region when a playlist URL errors or returns HTML", async () => {
+    const flaky = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/flaky/playlist.m3u`, "weur", {
+      fallbackRegions: ["apac"],
+      name: "Flaky URL",
+    });
+    expect(flaky.res.status).toBe(201);
+    expect(flaky.data.egress.region).toBe("apac");
+    expect(flaky.data.playlist.lastEgressRegion).toBe("apac");
+    expect(flaky.data.attempts.map((attempt: any) => attempt.region)).toEqual(["weur", "apac"]);
+    expect((await upstreamLog("/flaky/playlist.m3u")).length).toBe(2);
+
+    await resetUpstream();
+    const htmlFlaky = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/flaky-html/playlist.m3u`, "weur", {
+      fallbackRegions: ["jp"],
+      name: "HTML Flaky",
+    });
+    expect(htmlFlaky.res.status).toBe(201);
+    expect(htmlFlaky.data.egress.region).toBe("jp");
+    expect(htmlFlaky.data.imported).toBe(1);
+    const htmlLog = await upstreamLog("/flaky-html/playlist.m3u");
+    expect(htmlLog.length).toBe(2);
+  });
+
+  it("fails over mid-stream when the primary region returns a non-HLS 200 response", async () => {
+    const created = await createTextPlaylist(
+      `#EXTM3U\n#EXTINF:-1,Geo Flip\n${UPSTREAM_ORIGIN}/flaky-master.m3u8\n`,
+      "weur",
+      { fallbackRegions: ["apac"], name: "Stream Failover" },
+    );
+    expect(created.res.status).toBe(201);
+    const { feedKey, id } = created.data.playlist;
+    const channel = (await getChannels(id)).data.items[0];
+
+    await resetUpstream();
+    const res = await fetchFeed(`/f/${feedKey}/s/${channel.id}?region=weur`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-proxy-region")).toBe("apac");
+    const body = await res.text();
+    const urls = extractProxyUrls(body);
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain("r=apac");
+    expect(decodeTarget(urls[0]!)).toBe(`${UPSTREAM_ORIGIN}/live/chunks/seg480.ts`);
+    expect((await upstreamLog("/flaky-master.m3u8")).length).toBe(2);
+
+    // Segment URLs stay pinned to the region that actually served the manifest.
+    const segRes = await fetchFeed(urls[0]!);
+    expect(segRes.status).toBe(200);
+    expect(segRes.headers.get("x-proxy-region")).toBe("apac");
+
+    // Probe reports the winning fallback region.
+    await resetUpstream();
+    const probe = await apiJson(`/api/playlists/${id}/channels/${channel.id}/probe?region=weur`);
+    expect(probe.res.status).toBe(200);
+    expect(probe.data).toMatchObject({ ok: true, kind: "hls", region: "apac" });
+  });
+
+  it("updates settings, channel overrides, feed keys, refreshes and deletes playlists", async () => {
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/switch/playlist.m3u`, "weur", {
+      fallbackRegions: ["apac"],
+      name: "Ops Playlist",
+    });
+    expect(created.res.status).toBe(201);
+    expect(created.data.imported).toBe(1);
+    const id = created.data.playlist.id as string;
+    const oldFeed = created.data.playlist.feedKey as string;
+
+    // PATCH settings
+    const patched = await apiJson(`/api/playlists/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "Ops Renamed", region: "jp", fallbackRegions: ["weur", "weur", "apac"] }),
+    });
+    expect(patched.res.status).toBe(200);
+    expect(patched.data.playlist).toMatchObject({
+      name: "Ops Renamed",
+      region: "jp",
+      fallbackRegions: ["weur", "apac"],
+      lastEgressRegion: null,
+    });
+    // Existing fallback config survives a PATCH that doesn't mention it.
+    const nameOnly = await apiJson(`/api/playlists/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "Ops Final" }),
+    });
+    expect(nameOnly.data.playlist.name).toBe("Ops Final");
+    expect(nameOnly.data.playlist.fallbackRegions).toEqual(["weur", "apac"]);
+
+    // Channel-level override changes only that channel's feed region.
+    const channel = (await getChannels(id)).data.items[0];
+    const pinned = await apiJson(`/api/channels/${channel.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ region: "kr" }),
+    });
+    expect(pinned.res.status).toBe(200);
+    expect(pinned.data.channel).toMatchObject({ regionOverride: "kr", effectiveRegion: "kr" });
+    const feedPinned = await (await fetchFeed(`/f/${oldFeed}/playlist.m3u`)).text();
+    expect(feedPinned).toContain(`/f/${oldFeed}/s/${channel.id}?region=kr`);
+    const cleared = await apiJson(`/api/channels/${channel.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ region: null }),
+    });
+    expect(cleared.data.channel).toMatchObject({ regionOverride: null, effectiveRegion: "jp" });
+
+    // Rotate feed key: old feed + signed links die immediately, new feed works.
+    const probe = await apiJson(`/api/playlists/${id}/channels/${channel.id}/probe?region=jp`);
+    expect(probe.data.ok).toBe(true);
+    const rotated = await apiJson(`/api/playlists/${id}/rotate-feed`, { method: "POST" });
+    expect(rotated.res.status).toBe(200);
+    const newFeed = rotated.data.playlist.feedKey as string;
+    expect(newFeed).not.toBe(oldFeed);
+    expect((await fetchFeed(`/f/${oldFeed}/playlist.m3u`)).status).toBe(404);
+    expect((await fetchFeed(`/f/${newFeed}/playlist.m3u`)).status).toBe(200);
+
+    // Refresh: the upstream now fails (second hit to /switch). Channels survive and lastError is recorded.
+    const failedRefresh = await apiJson(`/api/playlists/${id}/refresh`, { method: "POST" });
+    expect(failedRefresh.res.status).toBe(502);
+    expect(failedRefresh.data.playlist.lastError).toBeTruthy();
+    const detailAfterFail = await apiJson(`/api/playlists/${id}`);
+    expect(detailAfterFail.data.playlist.lastError).toBeTruthy();
+    const channelsAfterFail = await getChannels(id);
+    expect(channelsAfterFail.data.total).toBe(1);
+
+    // Refresh success on a healthy URL playlist replaces channels and clears lastError.
+    await resetUpstream();
+    const healthy = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Healthy" });
+    expect(healthy.res.status).toBe(201);
+    const refreshed = await apiJson(`/api/playlists/${healthy.data.playlist.id}/refresh`, { method: "POST" });
+    expect(refreshed.res.status).toBe(200);
+    expect(refreshed.data.imported).toBe(6);
+    expect(refreshed.data.egress.region).toBe("jp");
+    expect(refreshed.data.playlist.lastError).toBeNull();
+
+    // Text playlist refresh re-parses stored content.
+    const text = await createTextPlaylist(`#EXTM3U\n#EXTINF:-1,Only One\n${UPSTREAM_ORIGIN}/live/stream.ts\n`, "auto", {
+      name: "Text Refresh",
+    });
+    const textRefresh = await apiJson(`/api/playlists/${text.data.playlist.id}/refresh`, { method: "POST" });
+    expect(textRefresh.res.status).toBe(200);
+    expect(textRefresh.data.imported).toBe(1);
+
+    // Delete removes the playlist and its feed.
+    const feedBeforeDelete = text.data.playlist.feedKey as string;
+    const deleted = await apiJson(`/api/playlists/${text.data.playlist.id}`, { method: "DELETE" });
+    expect(deleted.res.status).toBe(200);
+    expect((await fetchFeed(`/f/${feedBeforeDelete}/playlist.m3u`)).status).toBe(404);
+    expect((await apiJson(`/api/playlists/${text.data.playlist.id}`)).res.status).toBe(404);
+  });
+
+  it("rejects invalid input with clear 4xx errors", async () => {
+    const both = await apiJson("/api/playlists", {
+      method: "POST",
+      body: JSON.stringify({ url: `${UPSTREAM_ORIGIN}/playlist.m3u`, content: "#EXTM3U", region: "jp" }),
+    });
+    expect(both.res.status).toBe(400);
+
+    const badRegion = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "mars");
+    expect(badRegion.res.status).toBe(400);
+    expect(badRegion.data.error).toContain("Invalid region");
+
+    const badFallback = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", {
+      fallbackRegions: ["weur", "nope"],
+    });
+    expect(badFallback.res.status).toBe(400);
+
+    const badReferer = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { referer: "not-a-url" });
+    expect(badReferer.res.status).toBe(400);
+
+    const htmlText = await createTextPlaylist("<!doctype html><html>nope</html>", "jp");
+    expect(htmlText.res.status).toBe(422);
+
+    const emptyText = await createTextPlaylist("#EXTM3U\n#EXTINF:-1,No URL\nrtmp://nope.example/live\n", "jp");
+    expect(emptyText.res.status).toBe(422);
+
+    const htmlUrl = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/html-playlist.m3u`, "jp");
+    expect(htmlUrl.res.status).toBe(502);
+    expect(htmlUrl.data.error).toMatch(/HTML/i);
+
+    const emptyUrl = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/empty.m3u`, "jp");
+    expect(emptyUrl.res.status).toBe(502);
+    expect(emptyUrl.data.error).toMatch(/No playable channels/i);
+
+    const missing = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/always-fail.m3u`, "jp");
+    expect(missing.res.status).toBe(502);
+    expect(missing.data.attempts).toEqual([expect.objectContaining({ region: "jp", ok: false, status: 503 })]);
+
+    const noChanges = await apiJson("/api/playlists/does-not-exist", { method: "PATCH", body: "{}" });
+    expect(noChanges.res.status).toBe(404);
+
+    const badJson = await apiJson("/api/playlists", { method: "POST", body: "{not json" });
+    expect(badJson.res.status).toBe(400);
+  });
+});

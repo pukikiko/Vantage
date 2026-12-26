@@ -1,0 +1,225 @@
+# Vantage IPTV Proxy
+
+A region-aware IPTV proxy for Cloudflare Workers. Give it M3U playlists and an egress region for each playlist; Vantage fetches playlists and relays every channel, HLS variant, segment, init map and encryption key through that region. It includes a minimal web dashboard, a built-in HLS / MPEG-TS player, and a protected M3U URL you can paste into VLC, TiviMate, IPTV Smarters or any M3U-compatible player.
+
+Everything is private by default:
+
+- **Dashboard + API** require an admin session (`ADMIN_PASSWORD`, signed HttpOnly cookie).
+- **Player feed URLs** use a 256-bit per-playlist feed key embedded in the URL. They work without the admin cookie and can be rotated independently.
+- **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
+- **Public pages** (sign-in) contain no description of what the application does.
+
+## Preset playlists
+
+The empty dashboard offers one-click presets for the two geo-locked lists this project was built around:
+
+| Playlist | Preset region | URL |
+| --- | --- | --- |
+| Japan | `jp` (targeted) | `https://iptv-org.github.io/iptv/countries/jp.m3u` |
+| South Korea | `kr` (targeted) | `https://iptv-org.github.io/iptv/countries/kr.m3u` |
+
+See [Japan and South Korea targeting](#japan-and-south-korea-targeting) for how those regions work and what to expect.
+
+## Regions
+
+| ID | Name | Mechanism |
+| --- | --- | --- |
+| `auto` | Auto (edge) | Direct fetch from the Worker edge handling the request |
+| `jp` | Japan (targeted) | Country-targeted pool of `apac-ne` relays, verified in Japan (KIX/NRT) before use |
+| `kr` | South Korea (targeted) | Country-targeted pool of `apac-ne` relays, verified in South Korea (ICN) before use |
+| `apac-ne` | Northeast Asia-Pacific | Single `apac-ne` relay (best effort; may land in Japan or South Korea) |
+| `apac` | Asia-Pacific | Single `apac` relay |
+| `apac-se` | Southeast Asia-Pacific | Single `apac-se` relay |
+| `oc` | Oceania | Single `oc` relay |
+| `wnam` | Western North America | Single `wnam` relay |
+| `enam` | Eastern North America | Single `enam` relay |
+| `sam` | South America | Single `sam` relay (best effort) |
+| `weur` | Western Europe | Single `weur` relay |
+| `eeur` | Eastern Europe | Single `eeur` relay |
+| `me` | Middle East | Single `me` relay (best effort) |
+| `afr` | Africa | Single `afr` relay (best effort) |
+
+Each non-`auto` region is a Durable Object placed with a [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/). The Durable Object makes the upstream `fetch()`, so traffic leaves Cloudflare from the data center where that object runs. Objects are pinned once created.
+
+The **Regions** modal in the dashboard probes every relay by fetching `https://www.cloudflare.com/cdn-cgi/trace` through it and shows the actual colo / country / latency.
+
+### Japan and South Korea targeting
+
+Cloudflare does not offer country-level location hints. `apac-ne` objects can spawn in KIX/NRT (Japan) or ICN (South Korea). To improve the odds of getting the right country for geo-locked streams, `jp` and `kr` use a shared pool of `apac-ne` Durable Objects:
+
+1. Look for an existing pool node verified in the target country (`JP` or `KR` from the trace response) and reuse it.
+2. If none exists, create the next `apac-ne` shard, read its real country from inside the object, and record the result in D1 (`egress_nodes`).
+3. Repeat until a node lands in the target country (up to 32 pool nodes total), then cache and pin it for that profile.
+
+Pool placement is still **best effort**. The Egress Lab shows the actual result. If Cloudflare assigns all pool nodes elsewhere, the API returns a clear error; the built-in test suite simulates the pool landing in KIX/NRT before ICN to verify the retry logic.
+
+Useful fallbacks: for `jp` you can add `apac-ne` or `apac-se` as failover regions, and for `kr` `apac-ne` or `apac`. If none of your pool nodes land in the target country, using a VPS/proxy in that country as an upstream origin is the only guaranteed alternative — this Worker intentionally relies on Cloudflare egress only.
+
+## Player M3U URL
+
+For every playlist the dashboard shows a URL shaped like:
+
+```
+https://<your-worker>/f/<feedKey>/playlist.m3u
+```
+
+- `?region=jp` forces every channel through that region (otherwise each channel uses its own override or the playlist default).
+- Paste it into VLC (`Open Network Stream`), TiviMate, IPTV Smarters, Kodi (PVR IPTV Simple Client), etc.
+- Stream URLs inside the M3U look like `https://<your-worker>/f/<feedKey>/s/<channelId>?region=jp`.
+- Manifest children are rewritten to signed URLs under `https://<your-worker>/f/<feedKey>/r/<channelId>?r=...&u=...&sig=...`.
+- **Rotate key** invalidates the M3U and every signed stream URL for that playlist immediately.
+
+### Player authentication
+
+Feed URLs are capability URLs: anyone with the feed key can fetch that playlist's M3U and relay its streams. They cannot access the dashboard or admin API. Rotate the feed key if a player URL leaks.
+
+For an extra layer, put Cloudflare Access in front of the Worker and configure a service token on your player (VLC supports custom HTTP headers).
+
+## Relay behavior
+
+- **HLS**: master/media playlists are rewritten (`#EXT-X-STREAM-INF`, `#EXT-X-MEDIA`, `#EXT-X-KEY`, `#EXT-X-MAP`, segments, parts, etc.). Relative URLs resolve against the final URL after redirects. Multiple `URI="..."` attributes per line are handled.
+- **Sniffing**: playlists, streams and sub-resources are classified by extension and content type. Ambiguous responses (e.g. no extension, `application/octet-stream` / `text/plain`) are peeked byte-by-byte: `#EXTM3U` bodies are rewritten, anything else is streamed onward without buffering the whole body.
+- **MPEG-TS / MP4 / audio**: streamed through with `Range` / `If-Range` forwarded. The browser player uses hls.js for HLS, mpegts.js for MPEG-TS and native playback for MP4/audio.
+- **Headers**: playlist-level `User-Agent` and `Referer` can be set per playlist. Per-channel `#EXTVLCOPT:http-user-agent`, `#EXTVLCOPT:http-referrer`, `#EXTHTTP:{...}` and `#EXTINF` attributes `http-user-agent` / `http-referrer` (used by iptv-org lists) override them.
+- **Failover**: each playlist can list fallback regions. A region only wins if it returns a 2xx response that passes validation (an HLS manifest must start with `#EXTM3U`), so geo-blocked 200 HTML pages fail over too. Once a manifest is served, its signed child URLs stay pinned to the region that served it.
+- **Security**: only `http(s)` URLs; loopback/private/local hosts are blocked in production (`ALLOW_PRIVATE_HOSTS=true` opts in for local dev). Request bodies and playlists are capped at 5 MB, channels at 20,000 per playlist. `Set-Cookie` from upstreams is stripped and CORS headers are normalized.
+- **Refresh**: refreshes preserve the old channel list if upstream fails and surface the error in the dashboard. Channels are re-created with new IDs on successful refresh; player M3U feeds always reflect the latest channel IDs.
+
+## Requirements
+
+- Cloudflare account with Workers and D1 (the free plan works; Durable Objects on SQLite are available on the free plan).
+- Node.js 20+ and Wrangler 4.45+ (for automatic D1 provisioning) for local development/deployment.
+
+## Local development
+
+```bash
+npm install
+cp .dev.vars.example .dev.vars    # set ADMIN_PASSWORD, optionally ALLOW_PRIVATE_HOSTS=true
+npm run dev                       # http://localhost:8787
+```
+
+Wrangler creates a local D1 database automatically. Tables are also created lazily by the Worker on first use. Open `/login`, sign in with the password from `.dev.vars`, then add a playlist.
+
+Local Wrangler has no real Cloudflare colos, so region hints and `jp`/`kr` pools cannot be verified locally. Use `wrangler dev --remote` or a deployed Worker to see real placements in the Regions modal. Note: `--remote` uses real Cloudflare resources; use a separate D1/preview setup if you don't want to touch production data.
+
+### Tests
+
+```bash
+npm run check   # tsc --noEmit + vitest (unit + integration in workerd)
+```
+
+Integration tests run the Worker in workerd with real D1 + Durable Objects, and a loopback fake IPTV origin (`test/global-setup.ts`) serving HLS playlists, keys, segments with ranges, redirects, header-gated channels, flaky regions and a deterministic trace endpoint that simulates `apac-ne` pool placement (NRT/JP misses before ICN/KR).
+
+## Deploy
+
+### One-time setup
+
+```bash
+# Authenticate (or export CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID)
+npx wrangler login
+
+# 1. Deploy. Wrangler auto-provisions the D1 database `vantage-iptv-proxy`
+#    and writes its database_id into wrangler.jsonc.
+npm run deploy
+
+# 2. Set the admin password and recommended stable secrets.
+npx wrangler secret put ADMIN_PASSWORD
+openssl rand -base64 32 | npx wrangler secret put SESSION_SECRET
+openssl rand -base64 32 | npx wrangler secret put SIGNING_SECRET
+```
+
+The Worker fails closed if `ADMIN_PASSWORD` is missing: the sign-in page shows that access is not configured, and no API or asset is reachable.
+
+If automatic provisioning is disabled on your account, create the database and paste its ID into `wrangler.jsonc` first:
+
+```bash
+npx wrangler d1 create vantage-iptv-proxy
+```
+
+### Non-interactive deploy
+
+Copy `.env.example` to `.env.deploy` (gitignored) and fill in:
+
+```bash
+CLOUDFLARE_API_TOKEN=...     # Account: Workers Scripts Edit, D1 Edit, Account Settings Read
+CLOUDFLARE_ACCOUNT_ID=...
+```
+
+Then:
+
+```bash
+set -a; source .env.deploy; set +a; npm run deploy
+```
+
+The token needs **Workers Scripts: Edit** and **D1: Edit**. `Account Settings: Read` avoids a membership warning from Wrangler.
+
+### GitHub Workers Builds
+
+Connect the GitHub repository in **Workers & Pages → Create → Workers → Connect to Git**. Use:
+
+- **Build command**: leave empty (or `npm ci`)
+- **Deploy command**: `npm run deploy` (runs `wrangler deploy`; the Worker creates tables lazily, so no separate migration command is required)
+- **Root directory**: repository root (or `cf-iptv-proxy` if the project lives in a subfolder)
+
+Environment/secrets to configure on the Worker: `ADMIN_PASSWORD` (required), `SESSION_SECRET`, `SIGNING_SECRET` (recommended). `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` are provided by the Workers Builds integration; don't hardcode them.
+
+## API overview
+
+All admin endpoints require the session cookie from `POST /api/auth/login` (`{"password":"..."}`).
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/auth/login` | Sign in; sets HttpOnly session cookie (7 days) |
+| `POST` | `/api/auth/logout` | Clear session cookie |
+| `GET` | `/api/auth/session` | `{configured, authenticated}` |
+| `GET` | `/api/config` | Regions, presets, limits, defaults |
+| `GET` | `/api/regions/probe?region=jp` | Probe actual relay colo/country/latency |
+| `GET` / `POST` | `/api/playlists` | List / create playlists (`url` or `content`, `region`, optional `fallbackRegions`, `userAgent`, `referer`, `name`) |
+| `GET` / `PATCH` / `DELETE` | `/api/playlists/:id` | Detail+groups / update settings / delete |
+| `POST` | `/api/playlists/:id/refresh` | Re-fetch and re-parse |
+| `POST` | `/api/playlists/:id/rotate-feed` | Issue a new feed key |
+| `GET` | `/api/playlists/:id/channels?search=&group=&limit=&offset=` | Paged channel list |
+| `GET` | `/api/playlists/:id/channels/:channelId/probe?region=` | Stream kind/region metadata for the player |
+| `PATCH` | `/api/channels/:id` | Set/clear per-channel `region` override (`null` clears) |
+
+Player-facing (feed key in path, no admin cookie):
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`/`HEAD` | `/f/:feedKey/playlist.m3u?region=` | Player M3U with relayed stream URLs |
+| `GET`/`HEAD` | `/f/:feedKey/s/:channelId?region=` | Primary stream relay (manifest rewrite or passthrough) |
+| `GET`/`HEAD` | `/f/:feedKey/r/:channelId?r=&u=&sig=` | Signed manifest child / segment / key relay |
+
+Unauthenticated non-API routes redirect to `/login`; unauthenticated API calls return `401`. Invalid feed keys return `404 Not found`.
+
+## Project layout
+
+```
+src/
+  index.ts     Worker router, auth, admin API, feed playlist route
+  auth.ts      Password check, HMAC session cookies
+  login.ts     Generic standalone sign-in page (public)
+  egress.ts    Durable Object relay, location hints, JP/KR pool, probes
+  stream.ts    Resource resolution, failover, manifest/segment proxying
+  hls.ts       HLS URI rewriting
+  m3u.ts       M3U parser + player M3U builder
+  signing.ts   HMAC signing for relay URLs
+  db.ts        D1 schema + queries
+  http.ts      URL safety, response helpers, base64url
+  regions.ts   Region catalog + validation
+  env.ts       Bindings and constants
+public/        Minimal dashboard (vanilla HTML/CSS/JS), fonts, vendored players
+migrations/    Optional explicit D1 migration (runtime lazy schema matches it)
+test/          Unit + workerd integration tests and fake upstream
+scripts/       Vendor copy script
+wrangler.jsonc Worker config (assets gated via run_worker_first, DO + D1 bindings)
+```
+
+Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) (Apache-2.0) and [mpegts.js](https://github.com/xqq/mpegts.js) (Apache-2.0); license files are in `public/vendor/`. Fonts: Manrope and JetBrains Mono (SIL OFL).
+
+## Limitations
+
+- Location hints and the JP/KR pool are best effort, not guarantees of egress country.
+- No server-side transcoding; unsupported codecs/containers must be played by a compatible client.
+- No DVR/EPG/catch-up features.
+- Live stream playback in browsers depends on hls.js/mpegts.js and codec support; use VLC or another player for anything the browser can't decode.

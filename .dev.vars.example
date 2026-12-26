@@ -1,0 +1,17 @@
+# Local development secrets — copy to .dev.vars (gitignored) and edit.
+# `wrangler dev` loads this file automatically.
+
+# Required. Password for the dashboard login page.
+ADMIN_PASSWORD=vantage-dev-password
+
+# Optional. Stable HMAC secret for dashboard session cookies. If omitted,
+# one is derived from ADMIN_PASSWORD. Set a long random value in production.
+# SESSION_SECRET=
+
+# Optional. Fixed HMAC secret for signed relay URLs. If omitted, one is
+# generated and stored in D1.
+# SIGNING_SECRET=
+
+# Local development only: allow fetching playlists/streams from localhost/LAN.
+# Leave unset or "false" in production to block private-network targets.
+ALLOW_PRIVATE_HOSTS=true
