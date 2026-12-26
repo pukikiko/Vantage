@@ -1595,7 +1595,10 @@
       const extra = [];
       if (d.poolSize) extra.push(`pool: ${d.poolSize}`);
       if (d.node && d.node !== "edge") extra.push(d.node.split(":").pop() ? `node ${d.node.split(":").pop()}` : d.node);
-      resultHtml = `<span class="tag">${esc(d.colo || "?")}</span>${d.country ? `<span class="hint">${esc(d.country)}</span>` : ""}<span class="mono lab-ms">${Number(d.latencyMs || 0)} ms</span>${extra.length ? `<span class="hint lab-extra">${esc(extra.join(" · "))}</span>` : ""}`;
+      // The trace `loc` field can reflect the registration country of Cloudflare's
+      // egress IP rather than the data center, so only show a country label for
+      // the country-targeted profiles (where the colo list has verified it).
+      resultHtml = `<span class="tag">${esc(d.colo || "?")}</span>${region.targetCountry && d.country ? `<span class="hint">${esc(d.country)}</span>` : ""}<span class="mono lab-ms">${Number(d.latencyMs || 0)} ms</span>${extra.length ? `<span class="hint lab-extra">${esc(extra.join(" · "))}</span>` : ""}`;
     } else if (status === "error") {
       resultHtml = `<span class="lab-error" title="${esc(result.error || "Probe failed")}">${esc(result.error || "Probe failed")}</span>`;
     }

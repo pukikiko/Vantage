@@ -410,30 +410,38 @@ async function probeViaNode(
   return { colo, country, latencyMs: result.meta.durationMs, node: nodeName };
 }
 
-async function findPoolNodeInDb(env: Env, hint: RegionHint, targetCountry: string): Promise<PoolNode | null> {
+async function findPoolNodeInDb(
+  env: Env,
+  hint: RegionHint,
+  targetCountry: string,
+  targetColos: string[],
+): Promise<PoolNode | null> {
+  const placeholders = targetColos.map(() => "?").join(", ");
   const row = await env.DB.prepare(
-    `SELECT name, colo, country FROM egress_nodes
-     WHERE hint = ? AND country = ? AND status = 'ready' AND colo IS NOT NULL
+    `SELECT name, colo FROM egress_nodes
+     WHERE hint = ? AND status = 'ready' AND colo IN (${placeholders})
      ORDER BY latency_ms ASC, shard ASC
      LIMIT 1`,
   )
-    .bind(hint, targetCountry)
-    .first<{ name: string; colo: string; country: string }>();
+    .bind(hint, ...targetColos)
+    .first<{ name: string; colo: string }>();
   if (!row) return null;
-  return { name: row.name, colo: row.colo, country: row.country };
+  return { name: row.name, colo: row.colo, country: targetCountry };
 }
 
 /**
  * Find a relay node verified in the country targeted by `region` ("jp"/"kr").
  *
  * apac-ne objects can spawn in KIX/NRT (Japan) or ICN (South Korea). We create
- * pool shards one at a time, read the real colo/country from a trace request
- * made inside each object, and reuse the first node that landed in the target
- * country. Verified nodes stay pinned, so later requests are a cached lookup.
+ * pool shards one at a time, read the real colo from a trace request made
+ * inside each object, and reuse the first node whose colo is in the target
+ * country's accepted list. Verified nodes stay pinned, so later requests are a
+ * cached lookup.
  */
 export async function resolvePoolNode(env: Env, region: RegionId): Promise<PoolNode> {
   const info = getRegion(region);
-  if (!info.hint || !info.targetCountry) {
+  const targetColos = info.targetColos;
+  if (!info.hint || !info.targetCountry || !targetColos?.length) {
     throw new EgressTransportError(`${info.code} is not a country-targeted region`);
   }
   const hint = info.hint;
@@ -442,7 +450,7 @@ export async function resolvePoolNode(env: Env, region: RegionId): Promise<PoolN
   const cached = getCachedPoolNode(env.DB, region);
   if (cached) return cached;
 
-  const existing = await findPoolNodeInDb(env, hint, targetCountry);
+  const existing = await findPoolNodeInDb(env, hint, targetCountry, targetColos);
   if (existing) {
     cachePoolNode(env.DB, region, existing);
     return existing;
@@ -468,16 +476,17 @@ export async function resolvePoolNode(env: Env, region: RegionId): Promise<PoolN
 
     try {
       const probe = await probeViaNode(env, name, hint, region);
+      const matched = targetColos.includes(probe.colo);
       await env.DB.prepare(
         `UPDATE egress_nodes
          SET colo = ?, country = ?, latency_ms = ?, status = 'ready', last_probed_at = ?
          WHERE name = ?`,
       )
-        .bind(probe.colo, probe.country, probe.latencyMs, new Date().toISOString(), name)
+        .bind(probe.colo, matched ? targetCountry : probe.country, probe.latencyMs, new Date().toISOString(), name)
         .run();
 
-      if (probe.country === targetCountry) {
-        const node: PoolNode = { name, colo: probe.colo, country: probe.country };
+      if (matched) {
+        const node: PoolNode = { name, colo: probe.colo, country: targetCountry };
         cachePoolNode(env.DB, region, node);
         return node;
       }
@@ -491,14 +500,14 @@ export async function resolvePoolNode(env: Env, region: RegionId): Promise<PoolN
     }
   }
 
-  const raced = await findPoolNodeInDb(env, hint, targetCountry);
+  const raced = await findPoolNodeInDb(env, hint, targetCountry, targetColos);
   if (raced) {
     cachePoolNode(env.DB, region, raced);
     return raced;
   }
 
   throw new EgressTransportError(
-    `Could not place a relay in ${info.name}. Cloudflare did not assign any of the ${MAX_POOL_NODES} apac-ne pool nodes to ${targetCountry}. Try again later or choose another region.`,
+    `Could not place a relay in ${info.name}. None of the ${MAX_POOL_NODES} apac-ne pool nodes landed in ${targetColos.join("/")}. Try again later or choose another region.`,
   );
 }
 
@@ -568,7 +577,7 @@ export async function probeRegion(env: Env, region: RegionId): Promise<ProbeResu
     return {
       region,
       colo: probe.colo,
-      country: probe.country,
+      country: info.targetCountry,
       latencyMs: probe.latencyMs,
       hint: info.hint,
       bestEffort: info.bestEffort,

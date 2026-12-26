@@ -41,17 +41,19 @@ See [Japan and South Korea targeting](#japan-and-south-korea-targeting) for how 
 
 Each non-`auto` region is a Durable Object placed with a [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/). The Durable Object makes the upstream `fetch()`, so traffic leaves Cloudflare from the data center where that object runs. Objects are pinned once created.
 
-The **Regions** modal in the dashboard probes every relay by fetching `https://www.cloudflare.com/cdn-cgi/trace` through it and shows the actual colo / country / latency.
+The **Regions** modal in the dashboard probes every relay by fetching `https://www.cloudflare.com/cdn-cgi/trace` through it and shows the actual Cloudflare colo and latency.
 
 ### Japan and South Korea targeting
 
 Cloudflare does not offer country-level location hints. `apac-ne` objects can spawn in KIX/NRT (Japan) or ICN (South Korea). To improve the odds of getting the right country for geo-locked streams, `jp` and `kr` use a shared pool of `apac-ne` Durable Objects:
 
-1. Look for an existing pool node verified in the target country (`JP` or `KR` from the trace response) and reuse it.
-2. If none exists, create the next `apac-ne` shard, read its real country from inside the object, and record the result in D1 (`egress_nodes`).
+1. Look for an existing pool node whose recorded colo is in the target country's accepted list (`KIX`, `NRT`, `FUK`, `OKA`, `CTS` for Japan; `ICN` for South Korea) and reuse it.
+2. If none exists, create the next `apac-ne` shard, read its actual colo from a trace request made inside the object, and record the result in D1 (`egress_nodes`).
 3. Repeat until a node lands in the target country (up to 32 pool nodes total), then cache and pin it for that profile.
 
-Pool placement is still **best effort**. The Regions panel shows the actual result. If Cloudflare assigns all pool nodes elsewhere, the API returns a clear error; the built-in test suite simulates the pool landing in KIX/NRT before ICN to verify the retry logic.
+Selection deliberately uses the **colo code**, not the trace `loc` field. In a real deployment, relays in KIX/NRT/ICN reported `loc=AU` (the registration country of Cloudflare's shared egress IP range) while the colo codes correctly identified the Japanese and South Korean data centers. Pool nodes that land elsewhere remain in `egress_nodes` and can still be reused by the other target profile.
+
+Pool placement is still **best effort**. The Regions panel shows the actual result. If none of the pool nodes land in the target country, the API returns a clear error; the built-in test suite simulates the pool landing in KIX/NRT before ICN to verify the retry logic.
 
 Useful fallbacks: for `jp` you can add `apac-ne` or `apac-se` as failover regions, and for `kr` `apac-ne` or `apac`. If none of your pool nodes land in the target country, using a VPS/proxy in that country as an upstream origin is the only guaranteed alternative — this Worker intentionally relies on Cloudflare egress only.
 
@@ -118,8 +120,8 @@ Integration tests run the Worker in workerd with real D1 + Durable Objects, and 
 # Authenticate (or export CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID)
 npx wrangler login
 
-# 1. Deploy. Wrangler auto-provisions the D1 database `vantage-iptv-proxy`
-#    and writes its database_id into wrangler.jsonc.
+# 1. Deploy. This repository's wrangler.jsonc already points at the provisioned
+#    D1 database `vantage-iptv-proxy` (database_id 894572e4-...).
 npm run deploy
 
 # 2. Set the admin password and recommended stable secrets.
@@ -130,11 +132,13 @@ openssl rand -base64 32 | npx wrangler secret put SIGNING_SECRET
 
 The Worker fails closed if `ADMIN_PASSWORD` is missing: the sign-in page shows that access is not configured, and no API or asset is reachable.
 
-If automatic provisioning is disabled on your account, create the database and paste its ID into `wrangler.jsonc` first:
+If you deploy this code under a different Cloudflare account (or recreate the database), create a D1 database and replace `database_id` in `wrangler.jsonc`:
 
 ```bash
 npx wrangler d1 create vantage-iptv-proxy
 ```
+
+With no `database_id`, Wrangler 4.45+ can also auto-provision D1 on first deploy. Tables are created lazily by the Worker, so no migration step is required either way.
 
 ### Non-interactive deploy
 

@@ -35,8 +35,15 @@ export interface RegionInfo {
   hint: RegionHint | null;
   /** True when Cloudflare commonly places this hint in a nearby supported region. */
   bestEffort: boolean;
-  /** Country-targeted profiles only: required egress country reported by the probe. */
+  /** Country-targeted profiles only: country label for the verified relay. */
   targetCountry?: CountryTarget;
+  /**
+   * Country-targeted profiles only: Cloudflare colo codes accepted as being in
+   * the target country. Selection uses the actual colo reported by a trace
+   * request made inside the relay (the trace `loc` field can reflect the
+   * registration country of Cloudflare's egress IP rather than the data center).
+   */
+  targetColos?: string[];
 }
 
 export const REGIONS: RegionInfo[] = [
@@ -57,6 +64,7 @@ export const REGIONS: RegionInfo[] = [
     hint: "apac-ne",
     bestEffort: true,
     targetCountry: "JP",
+    targetColos: ["KIX", "NRT", "FUK", "OKA", "CTS"],
   },
   {
     id: "kr",
@@ -67,6 +75,7 @@ export const REGIONS: RegionInfo[] = [
     hint: "apac-ne",
     bestEffort: true,
     targetCountry: "KR",
+    targetColos: ["ICN"],
   },
   {
     id: "apac-ne",
