@@ -38,6 +38,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     tvg_logo TEXT,
     source_url TEXT NOT NULL,
     region_override TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
     user_agent TEXT,
     referer TEXT
   )`,
@@ -64,12 +65,22 @@ export const SCHEMA_STATEMENTS: string[] = [
 const schemaReady = new WeakSet<D1Database>();
 
 /**
- * Create tables on first use. The SQL matches migrations/0001_init.sql; doing it
- * lazily means a fresh deploy works immediately after Wrangler provisions D1.
+ * Create tables on first use and apply additive column changes to existing
+ * databases. Doing this lazily means a fresh deploy works immediately after
+ * Wrangler provisions D1, without a separate migration step.
  */
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady.has(db)) return;
   await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+
+  // Existing databases created before channel enable/disable need the column
+  // added in place. Existing channels default to enabled.
+  const columns = await db.prepare("PRAGMA table_info(channels)").all<{ name: string }>();
+  const hasEnabled = (columns.results ?? []).some((column) => column.name === "enabled");
+  if (!hasEnabled) {
+    await db.prepare("ALTER TABLE channels ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1").run();
+  }
+
   schemaReady.add(db);
 }
 
@@ -123,6 +134,7 @@ export interface ChannelRow {
   tvg_logo: string | null;
   source_url: string;
   region_override: string | null;
+  enabled: number;
   user_agent: string | null;
   referer: string | null;
 }
@@ -184,6 +196,7 @@ export function channelToJson(row: ChannelRow, playlistRegion: RegionId) {
     sourceUrl: row.source_url,
     regionOverride: override,
     effectiveRegion: override ?? playlistRegion,
+    enabled: row.enabled !== 0,
   };
 }
 
@@ -327,26 +340,39 @@ export async function getChannelById(db: D1Database, channelId: string): Promise
 // ---------------------------------------------------------------------------
 
 const INSERT_CHANNEL_SQL = `INSERT INTO channels
-  (id, playlist_id, position, name, group_title, tvg_id, tvg_name, tvg_logo, source_url, region_override, user_agent, referer)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`;
+  (id, playlist_id, position, name, group_title, tvg_id, tvg_name, tvg_logo, source_url, region_override, enabled, user_agent, referer)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 const INSERT_CHUNK_SIZE = 250;
 
-/** Insert parsed channels for a playlist in batched chunks. Returns inserted count. */
+export interface ChannelInitialState {
+  /** Preserve an existing channel id across a refresh when unchanged. */
+  id?: string;
+  enabled?: boolean;
+  regionOverride?: string | null;
+}
+
+/**
+ * Insert parsed channels for a playlist in batched chunks. Returns inserted count.
+ * `states` (optional, parallel to `channels`) preserves id / enabled / region
+ * override for channels that already existed before a refresh.
+ */
 export async function insertParsedChannels(
   db: D1Database,
   playlistId: string,
   channels: ParsedChannel[],
+  states?: Array<ChannelInitialState | undefined>,
 ): Promise<number> {
   let position = 0;
   let inserted = 0;
   for (let start = 0; start < channels.length; start += INSERT_CHUNK_SIZE) {
     const chunk = channels.slice(start, start + INSERT_CHUNK_SIZE);
-    const statements = chunk.map((channel) => {
+    const statements = chunk.map((channel, offset) => {
+      const state = states?.[start + offset];
       const statement = db
         .prepare(INSERT_CHANNEL_SQL)
         .bind(
-          newId("c"),
+          state?.id || newId("c"),
           playlistId,
           position++,
           channel.name.slice(0, 300),
@@ -355,6 +381,8 @@ export async function insertParsedChannels(
           channel.tvgName,
           channel.tvgLogo,
           channel.url,
+          normalizeChannelOverride(state?.regionOverride) ?? null,
+          state?.enabled === false ? 0 : 1,
           channel.userAgent,
           channel.referer,
         );
@@ -376,4 +404,94 @@ export async function countChannels(db: D1Database, playlistId: string): Promise
     .bind(playlistId)
     .first<{ count: number }>();
   return Number(row?.count ?? 0);
+}
+
+// ---------------------------------------------------------------------------
+// Combined "all playlists" feed
+// ---------------------------------------------------------------------------
+
+const ALL_FEED_KEY_SETTING = "all_feed_key";
+
+export interface CombinedChannelRow {
+  id: string;
+  name: string;
+  group_title: string;
+  tvg_id: string | null;
+  tvg_name: string | null;
+  tvg_logo: string | null;
+  region_override: string | null;
+  playlist_id: string;
+  playlist_name: string;
+  playlist_feed_key: string;
+  playlist_region: string;
+}
+
+/** Every enabled channel across all playlists, ordered by playlist name then position. */
+export async function listEnabledChannelsForAll(db: D1Database): Promise<CombinedChannelRow[]> {
+  const result = await db
+    .prepare(
+      `SELECT c.id, c.name, c.group_title, c.tvg_id, c.tvg_name, c.tvg_logo, c.region_override,
+              p.id AS playlist_id, p.name AS playlist_name, p.feed_key AS playlist_feed_key,
+              p.region AS playlist_region
+       FROM channels c
+       JOIN playlists p ON p.id = c.playlist_id
+       WHERE c.enabled = 1
+       ORDER BY p.name COLLATE NOCASE ASC, p.created_at ASC, c.position ASC`,
+    )
+    .all<CombinedChannelRow>();
+  return result.results ?? [];
+}
+
+export interface AllFeedStats {
+  enabledChannels: number;
+  totalChannels: number;
+  playlists: number;
+}
+
+export async function getAllFeedStats(db: D1Database): Promise<AllFeedStats> {
+  const row = await db
+    .prepare(
+      `SELECT (SELECT COUNT(*) FROM channels WHERE enabled = 1) AS enabled_channels,
+              (SELECT COUNT(*) FROM channels) AS total_channels,
+              (SELECT COUNT(*) FROM playlists) AS playlists`,
+    )
+    .first<{ enabled_channels: number; total_channels: number; playlists: number }>();
+  return {
+    enabledChannels: Number(row?.enabled_channels ?? 0),
+    totalChannels: Number(row?.total_channels ?? 0),
+    playlists: Number(row?.playlists ?? 0),
+  };
+}
+
+export async function getAllFeedKey(db: D1Database): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = ?")
+    .bind(ALL_FEED_KEY_SETTING)
+    .first<{ value: string }>();
+  return looksLikeFeedKey(row?.value) ? row!.value : null;
+}
+
+/** Lazily create the global combined-feed capability key. */
+export async function getOrCreateAllFeedKey(db: D1Database): Promise<string> {
+  const existing = await getAllFeedKey(db);
+  if (existing) return existing;
+  const generated = newFeedKey();
+  await db
+    .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)")
+    .bind(ALL_FEED_KEY_SETTING, generated)
+    .run();
+  return (await getAllFeedKey(db)) ?? generated;
+}
+
+/** Rotate the combined-feed key. Stream URLs already handed out keep using each playlist's own feed key. */
+export async function rotateAllFeedKey(db: D1Database): Promise<string> {
+  const generated = newFeedKey();
+  await db
+    .prepare(
+      `INSERT INTO settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(ALL_FEED_KEY_SETTING, generated)
+    .run();
+  return generated;
 }

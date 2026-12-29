@@ -8,7 +8,14 @@ import {
   truncateUtf8,
   isPrivateHost,
 } from "../src/http";
-import { buildOutputM3U, looksLikeHtml, parseM3U, suggestPlaylistName, type ParsedChannel } from "../src/m3u";
+import {
+  buildCombinedOutputM3U,
+  buildOutputM3U,
+  looksLikeHtml,
+  parseM3U,
+  suggestPlaylistName,
+  type ParsedChannel,
+} from "../src/m3u";
 import { renderLoginPage } from "../src/login";
 import {
   buildRegionOrder,
@@ -189,6 +196,80 @@ describe("buildOutputM3U", () => {
     });
     expect(forced).toContain("/s/c_0?region=auto");
     expect(forced).toContain("/s/c_1?region=auto");
+  });
+});
+
+describe("buildCombinedOutputM3U", () => {
+  it("mixes channels from multiple playlists using each playlist's feed key and region", () => {
+    const combined = buildCombinedOutputM3U({
+      origin: "https://relay.example",
+      channels: [
+        {
+          id: "c_jp",
+          name: "Japan One",
+          groupTitle: "News",
+          tvgId: "jp.one",
+          tvgName: "Japan One",
+          tvgLogo: "https://img.example/jp.png",
+          regionOverride: null,
+          playlistFeedKey: "fk_japan",
+          playlistRegion: "jp",
+        },
+        {
+          id: "c_kr",
+          name: "Korea One",
+          groupTitle: "Sports",
+          tvgId: null,
+          tvgName: null,
+          tvgLogo: null,
+          regionOverride: "weur",
+          playlistFeedKey: "fk_korea",
+          playlistRegion: "kr",
+        },
+        {
+          id: "c_kr2",
+          name: "Korea Two",
+          groupTitle: "",
+          tvgId: null,
+          tvgName: "Korea Two Alt",
+          tvgLogo: null,
+          regionOverride: null,
+          playlistFeedKey: "fk_korea",
+          playlistRegion: "kr",
+        },
+      ],
+    });
+    const lines = combined.trim().split("\n");
+    expect(lines[0]).toBe("#EXTM3U");
+    expect(lines[1]).toContain('tvg-id="jp.one"');
+    expect(lines[1]!.endsWith(",Japan One")).toBe(true);
+    expect(lines[2]).toBe("https://relay.example/f/fk_japan/s/c_jp?region=jp");
+    expect(lines[3]).toContain('group-title="Sports"');
+    expect(lines[4]).toBe("https://relay.example/f/fk_korea/s/c_kr?region=weur");
+    expect(lines[5]).toContain('tvg-name="Korea Two Alt"');
+    expect(lines[6]).toBe("https://relay.example/f/fk_korea/s/c_kr2?region=kr");
+
+    const forced = buildCombinedOutputM3U({
+      origin: "https://relay.example",
+      channels: [
+        {
+          id: "c_jp",
+          name: "Japan One",
+          groupTitle: "News",
+          tvgId: null,
+          tvgName: null,
+          tvgLogo: null,
+          regionOverride: null,
+          playlistFeedKey: "fk_japan",
+          playlistRegion: "jp",
+        },
+      ],
+      regionOverride: "auto",
+    });
+    expect(forced).toContain("/f/fk_japan/s/c_jp?region=auto");
+
+    const empty = buildCombinedOutputM3U({ origin: "https://relay.example", channels: [] });
+    expect(empty).toBe("#EXTM3U\n");
   });
 });
 

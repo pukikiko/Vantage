@@ -573,7 +573,8 @@ export async function handleFeedStreamRequest(
   if (!playlist) return playlistNotFound();
 
   const row = await getChannelWithPlaylist(env.DB, playlist.id, channelId);
-  if (!row) return playlistNotFound();
+  // Disabled channels disappear from playlists and stop relaying immediately.
+  if (!row || row.enabled === 0) return playlistNotFound();
 
   const url = new URL(request.url);
   const allowPrivate = env.ALLOW_PRIVATE_HOSTS === "true";
@@ -670,7 +671,7 @@ export async function handleFeedResourceRequest(
   if (!validSignature) return textResponse("Invalid or expired stream signature", 403, {}, true);
 
   const row = await getChannelWithPlaylist(env.DB, playlist.id, channelId);
-  if (!row) return playlistNotFound();
+  if (!row || row.enabled === 0) return playlistNotFound();
 
   const routing = routingFromRow(row);
   const range = method === "GET" && shouldForwardRange(targetUrl) ? request.headers.get("range") : null;

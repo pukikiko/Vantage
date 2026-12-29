@@ -270,31 +270,65 @@ export interface BuildOutputOptions {
   regionOverride?: RegionId | null;
 }
 
+function appendChannelLines(
+  lines: string[],
+  origin: string,
+  feedKey: string,
+  playlistRegion: RegionId,
+  channel: OutputChannel,
+  regionOverride: RegionId | null | undefined,
+): void {
+  const region: RegionId = regionOverride
+    ? regionOverride
+    : isRegionId(channel.regionOverride)
+      ? channel.regionOverride
+      : playlistRegion;
+
+  const params = new URLSearchParams();
+  params.set("region", region);
+  const streamUrl = `${origin}/f/${encodeURIComponent(feedKey)}/s/${encodeURIComponent(channel.id)}?${params.toString()}`;
+
+  const attrs: string[] = [];
+  if (channel.tvgId) attrs.push(`tvg-id="${cleanAttribute(channel.tvgId, 200)}"`);
+  attrs.push(`tvg-name="${cleanAttribute(channel.tvgName || channel.name, 300)}"`);
+  if (channel.tvgLogo) attrs.push(`tvg-logo="${cleanAttribute(channel.tvgLogo, 1000)}"`);
+  if (channel.groupTitle) attrs.push(`group-title="${cleanAttribute(channel.groupTitle, 160)}"`);
+
+  lines.push(`#EXTINF:-1 ${attrs.join(" ")},${cleanText(channel.name, 300)}`);
+  lines.push(streamUrl);
+}
+
 export function buildOutputM3U(options: BuildOutputOptions): string {
   const { origin, feedKey, playlistRegion, channels, regionOverride } = options;
   const lines: string[] = ["#EXTM3U"];
-
   for (const channel of channels) {
-    const region: RegionId = regionOverride
-      ? regionOverride
-      : isRegionId(channel.regionOverride)
-        ? channel.regionOverride
-        : playlistRegion;
-
-    const params = new URLSearchParams();
-    params.set("region", region);
-    const streamUrl = `${origin}/f/${encodeURIComponent(feedKey)}/s/${encodeURIComponent(channel.id)}?${params.toString()}`;
-
-    const attrs: string[] = [];
-    if (channel.tvgId) attrs.push(`tvg-id="${cleanAttribute(channel.tvgId, 200)}"`);
-    attrs.push(`tvg-name="${cleanAttribute(channel.tvgName || channel.name, 300)}"`);
-    if (channel.tvgLogo) attrs.push(`tvg-logo="${cleanAttribute(channel.tvgLogo, 1000)}"`);
-    if (channel.groupTitle) attrs.push(`group-title="${cleanAttribute(channel.groupTitle, 160)}"`);
-
-    lines.push(`#EXTINF:-1 ${attrs.join(" ")},${cleanText(channel.name, 300)}`);
-    lines.push(streamUrl);
+    appendChannelLines(lines, origin, feedKey, playlistRegion, channel, regionOverride);
   }
+  lines.push("");
+  return lines.join("\n");
+}
 
+export interface CombinedOutputChannel extends OutputChannel {
+  /** Feed key of the playlist this channel belongs to. */
+  playlistFeedKey: string;
+  /** Default egress region of the playlist this channel belongs to. */
+  playlistRegion: RegionId;
+}
+
+export interface BuildCombinedOutputOptions {
+  origin: string;
+  channels: CombinedOutputChannel[];
+  /** When set, every channel across every playlist is forced through this region. */
+  regionOverride?: RegionId | null;
+}
+
+/** One big M3U across every enabled channel of every ingested playlist. */
+export function buildCombinedOutputM3U(options: BuildCombinedOutputOptions): string {
+  const { origin, channels, regionOverride } = options;
+  const lines: string[] = ["#EXTM3U"];
+  for (const channel of channels) {
+    appendChannelLines(lines, origin, channel.playlistFeedKey, channel.playlistRegion, channel, regionOverride);
+  }
   lines.push("");
   return lines.join("\n");
 }

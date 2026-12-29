@@ -745,3 +745,189 @@ describe("failover, refresh and playlist lifecycle", () => {
     expect(badJson.res.status).toBe(400);
   });
 });
+
+describe("combined all-playlists feed + channel enable/disable", () => {
+  it("serves one M3U across all playlists, excludes disabled channels and blocks their relays", async () => {
+    const jp = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Alpha Japan" });
+    expect(jp.res.status).toBe(201);
+    const local = await createTextPlaylist(
+      `#EXTM3U\n#EXTINF:-1 group-title="Local",Local One\n${UPSTREAM_ORIGIN}/live/stream.ts\n#EXTINF:-1 group-title="Local",Local Two\n${UPSTREAM_ORIGIN}/live/stream.ts\n`,
+      "weur",
+      { name: "Zeta Local" },
+    );
+    expect(local.res.status).toBe(201);
+    const jpP = jp.data.playlist;
+    const localP = local.data.playlist;
+
+    const jpChannels = (await getChannels(jpP.id)).data.items as any[];
+    // Channels are enabled by default.
+    expect(jpChannels.every((channel) => channel.enabled === true)).toBe(true);
+    const news = jpChannels.find((channel) => channel.name === "News One");
+    const sports = jpChannels.find((channel) => channel.name === "Sports Center");
+    const localChannels = (await getChannels(localP.id)).data.items as any[];
+    const localOne = localChannels[0];
+    const localTwo = localChannels[1];
+
+    // Admin API for the combined feed requires the admin session.
+    expect((await apiJson("/api/all-feed", {}, false)).res.status).toBe(401);
+    expect((await apiJson("/api/all-feed/rotate", { method: "POST" }, false)).res.status).toBe(401);
+
+    const summary = await apiJson("/api/all-feed");
+    expect(summary.res.status).toBe(200);
+    expect(summary.data.feedKey).toMatch(/^fk_/);
+    expect(summary.data).toMatchObject({ enabledChannels: 8, totalChannels: 8, playlists: 2 });
+    expect(summary.data.path).toBe(`/all/${summary.data.feedKey}.m3u`);
+
+    // Public combined playlist works without the admin cookie.
+    const allFeed = await fetchFeed(summary.data.path);
+    expect(allFeed.status).toBe(200);
+    expect(allFeed.headers.get("access-control-allow-origin")).toBe("*");
+    expect(allFeed.headers.get("cache-control")).toBe("no-store");
+    expect(allFeed.headers.get("x-channel-count")).toBe("8");
+    const body = await allFeed.text();
+    expect(body.startsWith("#EXTM3U\n")).toBe(true);
+    const displayNames = body
+      .split("\n")
+      .filter((line) => line.startsWith("#EXTINF"))
+      .map((line) => line.slice(line.indexOf(",") + 1));
+    // Playlists are ordered by name: Alpha Japan then Zeta Local.
+    expect(displayNames).toEqual([
+      "News One",
+      "Sports Center",
+      "News Two",
+      "Radio Live",
+      "No Ext Live",
+      "Raw HLS",
+      "Local One",
+      "Local Two",
+    ]);
+    expect(body).toContain(`${ORIGIN}/f/${jpP.feedKey}/s/${news.id}?region=jp`);
+    expect(body).toContain(`${ORIGIN}/f/${localP.feedKey}/s/${localOne.id}?region=weur`);
+    expect(body).toContain(`${ORIGIN}/f/${localP.feedKey}/s/${localTwo.id}?region=weur`);
+
+    // A stream URL taken from the combined feed plays without the admin cookie.
+    const streamFromAll = await fetchFeed(`/f/${jpP.feedKey}/s/${news.id}?region=jp`);
+    expect(streamFromAll.status).toBe(200);
+    const master = await streamFromAll.text();
+    const variantUrls = extractProxyUrls(master);
+    expect(variantUrls).toHaveLength(3);
+    const signedVariantBeforeDisable = variantUrls[1]!;
+
+    // Force every channel through one region, HEAD, invalid region and bad keys.
+    const forced = await (await fetchFeed(`${summary.data.path}?region=kr`)).text();
+    const forcedStreamLines = forced.split("\n").filter((line) => line.startsWith("http"));
+    expect(forcedStreamLines).toHaveLength(8);
+    expect(forcedStreamLines.every((line) => line.endsWith("?region=kr"))).toBe(true);
+    const head = await fetchFeed(summary.data.path, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("x-channel-count")).toBe("8");
+    expect(await head.text()).toBe("");
+    expect((await fetchFeed(`${summary.data.path}?region=mars`)).status).toBe(400);
+    const wrongKey = await fetchFeed(`/all/fk_${"A".repeat(43)}.m3u`);
+    expect(wrongKey.status).toBe(404);
+    expect(await wrongKey.text()).toBe("Not found");
+    expect((await fetchFeed("/all/not-a-key.m3u")).status).toBe(404);
+
+    // Disable "News One".
+    const disabled = await apiJson(`/api/channels/${news.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disabled.res.status).toBe(200);
+    expect(disabled.data.channel).toMatchObject({ enabled: false, effectiveRegion: "jp" });
+
+    const summaryAfter = await apiJson("/api/all-feed");
+    expect(summaryAfter.data).toMatchObject({ enabledChannels: 7, totalChannels: 8, playlists: 2 });
+    const allAfter = await fetchFeed(summaryAfter.data.path);
+    expect(allAfter.headers.get("x-channel-count")).toBe("7");
+    const bodyAfter = await allAfter.text();
+    expect(bodyAfter).not.toContain(`/s/${news.id}?`);
+    expect(bodyAfter).toContain(`/s/${sports.id}?region=jp`);
+
+    // Disabled channels are omitted from their own playlist feed too.
+    const jpFeedAfter = await fetchFeed(`/f/${jpP.feedKey}/playlist.m3u`);
+    expect(jpFeedAfter.headers.get("x-channel-count")).toBe("5");
+    expect(await jpFeedAfter.text()).not.toContain(`/s/${news.id}?`);
+
+    // Relay + previously signed manifest child both stop while disabled.
+    const blockedStream = await fetchFeed(`/f/${jpP.feedKey}/s/${news.id}?region=jp`);
+    expect(blockedStream.status).toBe(404);
+    expect(await blockedStream.text()).toBe("Not found");
+    expect((await fetchFeed(signedVariantBeforeDisable)).status).toBe(404);
+
+    // Admin listing keeps the channel visible so it can be re-enabled.
+    const adminChannels = (await getChannels(jpP.id)).data.items as any[];
+    expect(adminChannels.find((channel) => channel.id === news.id)).toMatchObject({ enabled: false, effectiveRegion: "jp" });
+
+    // Validation + re-enable with a simultaneous region override.
+    expect(
+      (await apiJson(`/api/channels/${news.id}`, { method: "PATCH", body: JSON.stringify({ enabled: "yes" }) })).res.status,
+    ).toBe(400);
+    expect((await apiJson(`/api/channels/${news.id}`, { method: "PATCH", body: "{}" })).res.status).toBe(400);
+    const enabled = await apiJson(`/api/channels/${news.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: true, region: "weur" }),
+    });
+    expect(enabled.res.status).toBe(200);
+    expect(enabled.data.channel).toMatchObject({ enabled: true, regionOverride: "weur", effectiveRegion: "weur" });
+
+    const summaryEnabled = await apiJson("/api/all-feed");
+    expect(summaryEnabled.data.enabledChannels).toBe(8);
+    const bodyEnabled = await (await fetchFeed(summaryEnabled.data.path)).text();
+    expect(bodyEnabled).toContain(`/f/${jpP.feedKey}/s/${news.id}?region=weur`);
+    // A forced region query still overrides the channel's override.
+    expect((await fetchFeed(`/f/${jpP.feedKey}/s/${news.id}?region=jp`)).status).toBe(200);
+
+    // Rotate the combined-feed key: old combined URL dies, new one works.
+    const rotated = await apiJson("/api/all-feed/rotate", { method: "POST" });
+    expect(rotated.res.status).toBe(200);
+    expect(rotated.data).toMatchObject({ rotated: true, enabledChannels: 8 });
+    expect(rotated.data.feedKey).not.toBe(summary.data.feedKey);
+    expect((await fetchFeed(summary.data.path)).status).toBe(404);
+    const newFeed = await fetchFeed(rotated.data.path);
+    expect(newFeed.status).toBe(200);
+    expect(newFeed.headers.get("x-channel-count")).toBe("8");
+    expect(await newFeed.text()).toContain(`/f/${jpP.feedKey}/s/${news.id}?region=weur`);
+  });
+
+  it("keeps channel ids, enabled state and region overrides across a refresh; new channels default enabled", async () => {
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Refresh State" });
+    expect(created.res.status).toBe(201);
+    const p = created.data.playlist;
+    const before = (await getChannels(p.id)).data.items as any[];
+    const news = before.find((channel) => channel.name === "News One");
+    const radio = before.find((channel) => channel.name === "Radio Live");
+    const sports = before.find((channel) => channel.name === "Sports Center");
+
+    await apiJson(`/api/channels/${news.id}`, { method: "PATCH", body: JSON.stringify({ enabled: false }) });
+    await apiJson(`/api/channels/${radio.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false, region: "kr" }),
+    });
+
+    const refreshed = await apiJson(`/api/playlists/${p.id}/refresh`, { method: "POST" });
+    expect(refreshed.res.status).toBe(200);
+    expect(refreshed.data.imported).toBe(6);
+    const after = (await getChannels(p.id)).data.items as any[];
+    expect(after).toHaveLength(6);
+    expect(after.find((channel) => channel.name === "News One")).toMatchObject({ id: news.id, enabled: false });
+    expect(after.find((channel) => channel.name === "Radio Live")).toMatchObject({
+      id: radio.id,
+      enabled: false,
+      regionOverride: "kr",
+      effectiveRegion: "kr",
+    });
+    expect(after.find((channel) => channel.name === "Sports Center")).toMatchObject({ id: sports.id, enabled: true });
+
+    // Disabled state and preserved ids are reflected in the player feed.
+    const feed = await fetchFeed(`/f/${p.feedKey}/playlist.m3u`);
+    expect(feed.status).toBe(200);
+    expect(feed.headers.get("x-channel-count")).toBe("4");
+    const feedBody = await feed.text();
+    expect(feedBody).toContain(`/s/${sports.id}?region=jp`);
+    expect(feedBody).not.toContain(`/s/${news.id}?`);
+    expect(feedBody).not.toContain(`/s/${radio.id}?`);
+    // Existing stream URL for a still-enabled channel keeps working after refresh.
+    expect((await fetchFeed(`/f/${p.feedKey}/s/${sports.id}?region=jp`)).status).toBe(200);
+  });
+});

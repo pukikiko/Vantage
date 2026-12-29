@@ -13,6 +13,7 @@
     regionMap: new Map(),
     presets: [],
     playlists: [],
+    allFeed: null,
     selectedId: null,
     playlist: null,
     groups: [],
@@ -285,12 +286,13 @@
   async function init() {
     bindGlobalEvents();
     try {
-      const [config, list] = await Promise.all([api("/api/config"), api("/api/playlists")]);
+      const [config, list, allFeed] = await Promise.all([api("/api/config"), api("/api/playlists"), api("/api/all-feed")]);
       state.config = config;
       state.regions = config.regions || [];
       state.regionMap = new Map(state.regions.map((r) => [r.id, r]));
       state.presets = config.presets || [];
       state.playlists = list.playlists || [];
+      state.allFeed = allFeed || null;
       const saved = localStorage.getItem("vantage.selectedPlaylist");
       const initial = state.playlists.find((p) => p.id === saved) || state.playlists[0] || null;
       renderSidebar();
@@ -333,6 +335,37 @@
     return feedUrlFor(state.playlist, state.outputRegion);
   }
 
+  function allFeedUrl() {
+    return state.allFeed ? `${window.location.origin}${state.allFeed.path}` : "";
+  }
+
+  function allFeedSummaryText() {
+    const af = state.allFeed;
+    if (!af) return "";
+    const disabled = Math.max(0, Number(af.totalChannels || 0) - Number(af.enabledChannels || 0));
+    const bits = [`${fmtCount(af.enabledChannels)} channel${af.enabledChannels === 1 ? "" : "s"} enabled`];
+    if (disabled > 0) bits.push(`${fmtCount(disabled)} disabled`);
+    bits.push(`${fmtCount(af.playlists)} playlist${af.playlists === 1 ? "" : "s"}`);
+    return bits.join(" · ");
+  }
+
+  function updateAllFeedUI() {
+    const urlEl = $("#allFeedUrl");
+    const summary = $("#allFeedSummary");
+    if (urlEl) urlEl.textContent = allFeedUrl();
+    if (summary) summary.textContent = allFeedSummaryText();
+  }
+
+  async function refreshAllFeedSummary() {
+    try {
+      state.allFeed = await api("/api/all-feed");
+      updateAllFeedUI();
+    } catch (error) {
+      if (error && error.status === 401) return;
+      // Keep the previous summary if the refresh fails; the next load will correct it.
+    }
+  }
+
   function streamUrlFor(playlist, channel, region) {
     return `${window.location.origin}/f/${encodeURIComponent(playlist.feedKey)}/s/${encodeURIComponent(channel.id)}?region=${encodeURIComponent(region)}`;
   }
@@ -361,8 +394,9 @@
   }
 
   async function reloadPlaylists() {
-    const data = await api("/api/playlists");
+    const [data, af] = await Promise.all([api("/api/playlists"), api("/api/all-feed").catch(() => null)]);
     state.playlists = data.playlists || [];
+    if (af) state.allFeed = af;
     renderSidebar();
     return state.playlists;
   }
@@ -538,6 +572,7 @@
         </div>
       </header>
       ${p.lastError ? `<div class="alert" role="alert"><strong>Refresh failed.</strong> ${esc(p.lastError)}</div>` : ""}
+      ${renderAllFeedPanel()}
       ${renderFeedCard(p)}
       <section class="panel channels-panel">
         <div class="panel-head channels-head">
@@ -569,6 +604,25 @@
       options.push(`<option value="${esc(g.name)}" ${g.name === selected ? "selected" : ""}>${esc(g.name)} (${fmtCount(g.count)})</option>`);
     }
     return options.join("");
+  }
+
+  function renderAllFeedPanel() {
+    if (!state.allFeed) return "";
+    return `<section class="panel feed-panel all-feed-panel">
+      <div class="panel-head">
+        <h2>All playlists</h2>
+        <span class="hint" id="allFeedSummary">${esc(allFeedSummaryText())}</span>
+      </div>
+      <div class="url-row">
+        <code id="allFeedUrl">${esc(allFeedUrl())}</code>
+        <button type="button" class="btn btn-primary btn-sm" data-action="copy-all-feed">Copy</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="download-all-feed" title="Download combined M3U" aria-label="Download combined M3U">Download</button>
+      </div>
+      <div class="panel-foot">
+        <span class="hint">One combined M3U with every enabled channel from all playlists.</span>
+        <button type="button" class="link-btn" data-action="rotate-all-feed">Rotate key</button>
+      </div>
+    </section>`;
   }
 
   function renderFeedCard(p) {
@@ -659,10 +713,12 @@
     return state.channels
       .map((channel) => {
         const pinned = !!channel.regionOverride && channel.regionOverride !== state.playlist.region;
-        return `<div class="ch-row" data-channel-id="${esc(channel.id)}">
+        const enabled = channel.enabled !== false;
+        const off = enabled ? "" : " disabled";
+        return `<div class="ch-row${enabled ? "" : " ch-disabled"}" data-channel-id="${esc(channel.id)}">
           ${logoHtml(channel)}
           <div class="ch-info">
-            <button type="button" class="ch-name" data-action="play-channel" data-channel="${esc(channel.id)}" title="${esc(channel.name)}">${esc(channel.name)}</button>
+            <button type="button" class="ch-name" data-action="play-channel" data-channel="${esc(channel.id)}" title="${esc(channel.name)}"${off}>${esc(channel.name)}</button>
             <div class="ch-sub">
               ${channel.groupTitle ? `<span>${esc(channel.groupTitle)}</span>` : `<span class="faint">Ungrouped</span>`}
               ${channel.tvgId ? `<span class="mono">· ${esc(channel.tvgId)}</span>` : ""}
@@ -670,12 +726,61 @@
           </div>
           <span class="tag" title="${pinned ? "Channel-specific region" : "Playlist region"}">${esc(regionOf(channel.effectiveRegion).code)}${pinned ? " *" : ""}</span>
           <div class="ch-actions">
-            <button type="button" class="btn btn-ghost btn-sm ch-copy" data-action="copy-channel" data-channel="${esc(channel.id)}">Copy</button>
-            <button type="button" class="btn btn-primary btn-sm btn-play" data-action="play-channel" data-channel="${esc(channel.id)}">Play</button>
+            <label class="switch" title="${enabled ? "Enabled" : "Disabled"}">
+              <input type="checkbox" class="ch-toggle" data-channel="${esc(channel.id)}" ${enabled ? "checked" : ""} aria-label="${enabled ? "Disable" : "Enable"} ${esc(channel.name)}">
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+            <button type="button" class="btn btn-ghost btn-sm ch-copy" data-action="copy-channel" data-channel="${esc(channel.id)}"${off}>Copy</button>
+            <button type="button" class="btn btn-primary btn-sm btn-play" data-action="play-channel" data-channel="${esc(channel.id)}"${off}>Play</button>
           </div>
         </div>`;
       })
       .join("");
+  }
+
+  /** Update one channel row in place after an enable/disable toggle. */
+  function syncChannelRow(channel, busy) {
+    const row = document.querySelector(`.ch-row[data-channel-id="${channel.id}"]`);
+    if (!row) return;
+    const enabled = channel.enabled !== false;
+    row.classList.toggle("ch-disabled", !enabled);
+    const toggle = row.querySelector(".ch-toggle");
+    if (toggle) {
+      toggle.checked = enabled;
+      toggle.disabled = !!busy;
+      toggle.setAttribute("aria-label", `${enabled ? "Disable" : "Enable"} ${channel.name}`);
+    }
+    const label = row.querySelector(".switch");
+    if (label) label.title = enabled ? "Enabled" : "Disabled";
+    const nameBtn = row.querySelector(".ch-name");
+    if (nameBtn) nameBtn.disabled = !enabled;
+    const copyBtn = row.querySelector(".ch-copy");
+    if (copyBtn) copyBtn.disabled = !enabled;
+    const playBtn = row.querySelector(".btn-play");
+    if (playBtn) playBtn.disabled = !enabled;
+  }
+
+  async function setChannelEnabled(channelId, enabled) {
+    const channel = state.channels.find((c) => c.id === channelId);
+    if (!channel) return;
+    const previous = channel.enabled !== false;
+    if (previous === enabled) return;
+    channel.enabled = enabled;
+    syncChannelRow(channel, true);
+    try {
+      const result = await api(`/api/channels/${encodeURIComponent(channelId)}`, {
+        method: "PATCH",
+        body: { enabled },
+      });
+      Object.assign(channel, result.channel);
+      syncChannelRow(channel, false);
+      await refreshAllFeedSummary();
+    } catch (error) {
+      if (error && error.status === 401) return;
+      channel.enabled = previous;
+      syncChannelRow(channel, false);
+      toast(error && error.message ? error.message : "Couldn't update channel.", "error");
+    }
   }
 
   function renderSkeletonRows() {
@@ -732,6 +837,7 @@
       const egress = result.egress ? ` via ${regionOf(result.egress.region).code}` : "";
       toast(`Refreshed ${result.playlist.name} — ${fmtCount(result.imported)} channels${egress}`, "success");
       state.refreshBusy = false;
+      await refreshAllFeedSummary();
       await selectPlaylist(result.playlist.id);
     } catch (error) {
       if (error && error.status === 401) return;
@@ -1138,6 +1244,21 @@
     });
   }
 
+  function requestRotateAllFeedKey() {
+    if (!state.allFeed) return;
+    openConfirmDialog({
+      title: "Rotate all-playlists key?",
+      messageHtml: `The combined M3U URL stops working immediately. Per-playlist URLs and streams are unaffected.`,
+      confirmLabel: "Rotate",
+      onConfirm: async () => {
+        const result = await api("/api/all-feed/rotate", { method: "POST" });
+        state.allFeed = result;
+        updateAllFeedUI();
+        toast("All-playlists key rotated.", "success");
+      },
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // Player
   // ---------------------------------------------------------------------------
@@ -1179,7 +1300,7 @@
   function openPlayer(channelId) {
     if (!state.playlist) return;
     const channel = state.channels.find((c) => c.id === channelId);
-    if (!channel) return;
+    if (!channel || channel.enabled === false) return;
     if (state.modal) closeModal();
     const playlist = state.playlist;
     const initialRegion = channel.effectiveRegion || playlist.region;
@@ -1790,6 +1911,23 @@
           toast("M3U download started.", "info");
           break;
         }
+        case "copy-all-feed":
+          if (state.allFeed) copyWithToast(allFeedUrl(), "M3U URL copied.");
+          break;
+        case "download-all-feed": {
+          if (!state.allFeed) break;
+          const link = document.createElement("a");
+          link.href = allFeedUrl();
+          link.download = "all-playlists.m3u";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          toast("M3U download started.", "info");
+          break;
+        }
+        case "rotate-all-feed":
+          requestRotateAllFeedKey();
+          break;
         case "load-more":
           loadMoreChannels();
           break;
@@ -1809,7 +1947,7 @@
           break;
         case "copy-channel": {
           const channel = state.channels.find((c) => c.id === actionEl.dataset.channel);
-          if (channel && state.playlist) {
+          if (channel && channel.enabled !== false && state.playlist) {
             copyWithToast(streamUrlFor(state.playlist, channel, channel.effectiveRegion), "Stream URL copied.");
           }
           break;
@@ -1833,7 +1971,12 @@
 
     document.addEventListener("change", (event) => {
       const target = event.target;
-      if (!target || !target.id) return;
+      if (!target) return;
+      if (target.classList && target.classList.contains("ch-toggle")) {
+        if (target.dataset.channel) setChannelEnabled(target.dataset.channel, !!target.checked);
+        return;
+      }
+      if (!target.id) return;
       if (target.id === "outputRegion") {
         state.outputRegion = target.value;
         updateOutputUrlUI();

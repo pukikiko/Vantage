@@ -876,7 +876,91 @@ textarea:focus-visible {
 .ch-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+}
+
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  cursor: pointer;
+}
+
+.switch input {
+  position: absolute;
+  width: 0;
+  height: 0;
+  opacity: 0;
+}
+
+.switch-track {
+  position: relative;
+  display: block;
+  width: 28px;
+  height: 16px;
+  border: 1px solid #3a424e;
+  border-radius: 99px;
+  background: #242a32;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #8a929e;
+  transition: transform 0.12s, background 0.12s;
+}
+
+.switch input:checked + .switch-track {
+  border-color: #6b5a3d;
+  background: #3b3221;
+}
+
+.switch input:checked + .switch-track::after {
+  transform: translateX(12px);
+  background: var(--accent);
+}
+
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid #7a6643;
+  outline-offset: 2px;
+}
+
+.switch input:disabled + .switch-track {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.ch-row.ch-disabled .ch-logo,
+.ch-row.ch-disabled .ch-info {
+  opacity: 0.45;
+}
+
+.ch-name:disabled {
+  color: var(--text);
+  cursor: default;
+}
+
+.ch-name:disabled:hover {
+  color: var(--text);
+}
+
+.ch-row.ch-disabled .btn-play:disabled {
+  background: #1c2129;
+  border-color: var(--border);
+  color: var(--muted);
+  opacity: 0.7;
+  box-shadow: none;
+}
+
+.ch-row.ch-disabled .ch-copy:disabled {
+  opacity: 0.4;
 }
 
 .ch-copy {

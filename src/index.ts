@@ -30,19 +30,28 @@ import {
 import {
   channelToJson,
   ensureSchema,
+  getAllFeedKey,
+  getAllFeedStats,
   getChannelById,
   getChannelPage,
   getChannelWithPlaylist,
   getGroups,
+  getOrCreateAllFeedKey,
   getPlaylist,
   getPlaylistByFeedKey,
   insertParsedChannels,
   listAllChannels,
+  listEnabledChannelsForAll,
   listPlaylists,
+  looksLikeFeedKey,
   newFeedKey,
   newId,
+  normalizeChannelOverride,
   normalizePlaylistRegion,
   playlistToJson,
+  rotateAllFeedKey,
+  type AllFeedStats,
+  type ChannelInitialState,
   type ChannelRow,
 } from "./db";
 import {
@@ -55,10 +64,12 @@ import {
   preflightResponse,
   readTextWithLimit,
   textResponse,
+  timingSafeEqualString,
   truncateUtf8,
 } from "./http";
 import { renderLoginPage } from "./login";
 import {
+  buildCombinedOutputM3U,
   buildOutputM3U,
   looksLikeHtml,
   parseM3U,
@@ -184,6 +195,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     return await routeFeed(request, env, url);
   }
 
+  // Combined "all playlists" M3U, authenticated by its own capability key.
+  if (path.startsWith("/all/")) {
+    return await routeAllFeed(request, env, url);
+  }
+
   // Everything else — dashboard, static assets and admin API — requires a session.
   if (path.startsWith("/api/")) {
     if (!(await isAdminAuthenticated(request, env))) return unauthorizedApiResponse();
@@ -303,7 +319,8 @@ async function handleFeedPlaylistRequest(
   }
   const forcedRegion = regionParam && isRegionId(regionParam) ? regionParam : null;
 
-  const channels = await listAllChannels(env.DB, row.id);
+  // Disabled channels are omitted from the player M3U.
+  const channels = (await listAllChannels(env.DB, row.id)).filter((channel) => channel.enabled !== 0);
   const playlistRegion = normalizePlaylistRegion(row);
   const body = buildOutputM3U({
     origin: url.origin,
@@ -335,6 +352,77 @@ async function handleFeedPlaylistRequest(
   );
 
   return new Response(method === "HEAD" ? null : body, { status: 200, headers });
+}
+
+/**
+ * GET/HEAD /all/:allFeedKey.m3u[?region=...]
+ * One combined M3U containing every enabled channel from every ingested
+ * playlist. Authenticated only by the rotatable all-playlists feed key.
+ * Stream URLs inside keep using each playlist's own feed key.
+ */
+async function routeAllFeed(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method === "OPTIONS") return preflightResponse();
+  const method = request.method === "HEAD" ? "HEAD" : request.method === "GET" ? "GET" : null;
+  if (!method) return textResponse("Method not allowed", 405, { Allow: "GET, HEAD, OPTIONS" }, true);
+
+  const notFound = () => textResponse("Not found", 404, { "x-robots-tag": "noindex" }, true);
+
+  let rawKey = url.pathname.slice("/all/".length);
+  if (rawKey.endsWith(".m3u")) rawKey = rawKey.slice(0, -4);
+  if (!rawKey || rawKey.includes("/")) return notFound();
+  const providedKey = safeDecode(rawKey);
+
+  const storedKey = await getAllFeedKey(env.DB);
+  if (!storedKey || !looksLikeFeedKey(providedKey) || !timingSafeEqualString(providedKey, storedKey)) {
+    return notFound();
+  }
+
+  const regionParam = url.searchParams.get("region");
+  if (regionParam !== null && !isRegionId(regionParam)) {
+    return textResponse("Bad request", 400, {}, true);
+  }
+  const forcedRegion = regionParam && isRegionId(regionParam) ? regionParam : null;
+
+  const rows = await listEnabledChannelsForAll(env.DB);
+  const body = buildCombinedOutputM3U({
+    origin: url.origin,
+    channels: rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      groupTitle: row.group_title,
+      tvgId: row.tvg_id,
+      tvgName: row.tvg_name,
+      tvgLogo: row.tvg_logo,
+      regionOverride: row.region_override,
+      playlistFeedKey: row.playlist_feed_key,
+      playlistRegion: normalizePlaylistRegion({ region: row.playlist_region }),
+    })),
+    regionOverride: forcedRegion,
+  });
+
+  const headers = applyCors(
+    new Headers({
+      "content-type": "audio/x-mpegurl; charset=utf-8",
+      "content-disposition": 'inline; filename="all.m3u"',
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-channel-count": String(rows.length),
+      "x-robots-tag": "noindex, nofollow",
+      "referrer-policy": "no-referrer",
+    }),
+  );
+
+  return new Response(method === "HEAD" ? null : body, { status: 200, headers });
+}
+
+function allFeedSummary(key: string, stats: AllFeedStats) {
+  return {
+    feedKey: key,
+    path: `/all/${encodeURIComponent(key)}.m3u`,
+    enabledChannels: stats.enabledChannels,
+    totalChannels: stats.totalChannels,
+    playlists: stats.playlists,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +677,20 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         channelPageLimit: CHANNEL_PAGE_LIMIT,
       },
     });
+  }
+
+  // /api/all-feed — summary + key for the combined "all playlists" M3U
+  if (path === "/api/all-feed") {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    const key = await getOrCreateAllFeedKey(env.DB);
+    return safeJson(allFeedSummary(key, await getAllFeedStats(env.DB)));
+  }
+
+  // /api/all-feed/rotate — replace the combined-feed key
+  if (path === "/api/all-feed/rotate") {
+    if (method !== "POST") return apiError(405, "Method not allowed");
+    const key = await rotateAllFeedKey(env.DB);
+    return safeJson({ ...allFeedSummary(key, await getAllFeedStats(env.DB)), rotated: true });
   }
 
   // GET /api/regions/probe?region=jp
@@ -907,11 +1009,30 @@ async function refreshPlaylist(env: Env, playlistId: string): Promise<Response> 
     });
   }
 
+  // Preserve existing channel ids, enabled state and region overrides for
+  // channels that still exist after re-parsing. New channels start enabled.
+  const previousChannels = await listAllChannels(env.DB, playlistId);
+  const stateBuckets = new Map<string, ChannelRow[]>();
+  const stateKey = (url: string, name: string, groupTitle: string) => `${url}\n${name}\n${groupTitle}`;
+  for (const existing of previousChannels) {
+    const key = stateKey(existing.source_url, existing.name, existing.group_title);
+    const bucket = stateBuckets.get(key);
+    if (bucket) bucket.push(existing);
+    else stateBuckets.set(key, [existing]);
+  }
+  const states: Array<ChannelInitialState | undefined> = loaded.channels.map((channel) => {
+    const key = stateKey(channel.url, channel.name.slice(0, 300), channel.groupTitle.slice(0, 160));
+    const existing = stateBuckets.get(key)?.shift();
+    return existing
+      ? { id: existing.id, enabled: existing.enabled !== 0, regionOverride: existing.region_override }
+      : undefined;
+  });
+
   const now = nowIso();
   await env.DB.prepare("DELETE FROM channels WHERE playlist_id = ?").bind(playlistId).run();
   let imported = 0;
   try {
-    imported = await insertParsedChannels(env.DB, playlistId, loaded.channels);
+    imported = await insertParsedChannels(env.DB, playlistId, loaded.channels, states);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to store channels";
     await env.DB.prepare("UPDATE playlists SET last_error = ?, updated_at = ? WHERE id = ?")
@@ -945,17 +1066,39 @@ async function updateChannel(request: Request, env: Env, channelId: string): Pro
   const row = await getChannelById(env.DB, channelId);
   if (!row) return apiError(404, "Channel not found");
   const body = await readJsonObject(request);
-  if (!("region" in body)) throw new ApiProblem(400, "Provide a region id or null to clear the override");
-
-  let override: RegionId | null;
-  if (body.region === null || body.region === "") {
-    override = null;
-  } else {
-    override = parseRegionField(body.region);
+  const hasRegion = "region" in body;
+  const hasEnabled = "enabled" in body;
+  if (!hasRegion && !hasEnabled) {
+    throw new ApiProblem(400, "Provide enabled and/or region (region null clears the override).");
   }
 
-  await env.DB.prepare("UPDATE channels SET region_override = ? WHERE id = ?").bind(override, channelId).run();
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  let override = normalizeChannelOverride(row.region_override);
+  let enabled = row.enabled !== 0;
+
+  if (hasRegion) {
+    if (body.region === null || body.region === "") {
+      override = null;
+    } else {
+      override = parseRegionField(body.region);
+    }
+    sets.push("region_override = ?");
+    binds.push(override);
+  }
+  if (hasEnabled) {
+    if (typeof body.enabled !== "boolean") {
+      throw new ApiProblem(400, "enabled must be true or false");
+    }
+    enabled = body.enabled;
+    sets.push("enabled = ?");
+    binds.push(enabled ? 1 : 0);
+  }
+
+  await env.DB.prepare(`UPDATE channels SET ${sets.join(", ")} WHERE id = ?`)
+    .bind(...binds, channelId)
+    .run();
   const playlistRegion = normalizePlaylistRegion({ region: row.playlist_region });
-  const updatedRow: ChannelRow = { ...row, region_override: override };
+  const updatedRow: ChannelRow = { ...row, region_override: override, enabled: enabled ? 1 : 0 };
   return safeJson({ channel: channelToJson(updatedRow, playlistRegion) });
 }

@@ -6,6 +6,8 @@ Everything is private by default:
 
 - **Dashboard + API** require an admin session (`ADMIN_PASSWORD`, signed HttpOnly cookie).
 - **Player feed URLs** use a 256-bit per-playlist feed key embedded in the URL. They work without the admin cookie and can be rotated independently.
+- **One combined M3U** (`/all/<allFeedKey>.m3u`) contains every enabled channel from every ingested playlist and has its own rotatable key.
+- **Per-channel enable/disable** controls which channels appear in client playlists and whether their relays respond. Channels start enabled, and state survives playlist refreshes.
 - **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
 - **Public pages** (sign-in) contain no description of what the application does.
 
@@ -71,9 +73,33 @@ https://<your-worker>/f/<feedKey>/playlist.m3u
 - Manifest children are rewritten to signed URLs under `https://<your-worker>/f/<feedKey>/r/<channelId>?r=...&u=...&sig=...`.
 - **Rotate key** invalidates the M3U and every signed stream URL for that playlist immediately.
 
+### All playlists (combined M3U)
+
+The dashboard also shows a combined URL for every ingested playlist:
+
+```
+https://<your-worker>/all/<allFeedKey>.m3u
+```
+
+- It contains every **enabled** channel across all playlists, ordered by playlist name, then channel position.
+- Stream URLs inside use each channel's own playlist feed key, region override and playlist region.
+- `?region=jp` forces every channel in the combined playlist through that region.
+- **Rotate key** on the All playlists panel replaces `<allFeedKey>`, invalidating the combined URL. Per-playlist URLs and already-issued stream URLs are unaffected (use each playlist's Rotate key to revoke those). The combined M3U is rebuilt on every request, so it immediately picks up new playlists, channel edits and per-playlist key rotations.
+- Disabled channels are omitted from both per-playlist and combined M3Us.
+
+### Enable / disable channels
+
+Channels are **enabled by default**. Each channel row has a toggle:
+
+- Disabling a channel removes it from the per-playlist M3U and the combined M3U.
+- Its `/s/...` stream URL and signed `/r/...` manifest children return `404 Not found` while disabled, so existing players lose access too.
+- Disabled channels remain visible (dimmed) in the dashboard so they can be re-enabled.
+- Refreshing a playlist preserves `enabled`, region overrides and channel IDs for channels that still exist; newly discovered channels start enabled.
+- API: `PATCH /api/channels/:id` with `{"enabled": false}` or `{"enabled": true}` (optionally combined with `"region": "kr"` / `"region": null`).
+
 ### Player authentication
 
-Feed URLs are capability URLs: anyone with the feed key can fetch that playlist's M3U and relay its streams. They cannot access the dashboard or admin API. Rotate the feed key if a player URL leaks.
+Feed URLs are capability URLs: anyone with the key can fetch that M3U and relay its streams. They cannot access the dashboard or admin API. Rotate the feed key if a player URL leaks.
 
 For an extra layer, put Cloudflare Access in front of the Worker and configure a service token on your player (VLC supports custom HTTP headers).
 
@@ -85,7 +111,7 @@ For an extra layer, put Cloudflare Access in front of the Worker and configure a
 - **Headers**: playlist-level `User-Agent` and `Referer` can be set per playlist. Per-channel `#EXTVLCOPT:http-user-agent`, `#EXTVLCOPT:http-referrer`, `#EXTHTTP:{...}` and `#EXTINF` attributes `http-user-agent` / `http-referrer` (used by iptv-org lists) override them.
 - **Failover**: each playlist can list fallback regions. A region only wins if it returns a 2xx response that passes validation (an HLS manifest must start with `#EXTM3U`), so geo-blocked 200 HTML pages fail over too. Once a manifest is served, its signed child URLs stay pinned to the region that served it.
 - **Security**: only `http(s)` URLs; loopback/private/local hosts are blocked in production (`ALLOW_PRIVATE_HOSTS=true` opts in for local dev). Request bodies and playlists are capped at 5 MB, channels at 20,000 per playlist. `Set-Cookie` from upstreams is stripped and CORS headers are normalized.
-- **Refresh**: refreshes preserve the old channel list if upstream fails and surface the error in the dashboard. Channels are re-created with new IDs on successful refresh; player M3U feeds always reflect the latest channel IDs.
+- **Refresh**: refreshes preserve the old channel list if upstream fails and surface the error in the dashboard. On success, channels that still exist keep their ID, enabled state and region override; new channels get fresh IDs and start enabled. Player M3U feeds always reflect the latest channel data.
 
 ## Requirements
 
@@ -177,6 +203,8 @@ All admin endpoints require the session cookie from `POST /api/auth/login` (`{"p
 | `POST` | `/api/auth/logout` | Clear session cookie |
 | `GET` | `/api/auth/session` | `{configured, authenticated}` |
 | `GET` | `/api/config` | Regions, presets, limits, defaults |
+| `GET` | `/api/all-feed` | Combined-feed key, path, enabled/total channel counts and playlist count |
+| `POST` | `/api/all-feed/rotate` | Issue a new combined-feed key |
 | `GET` | `/api/regions/probe?region=jp` | Probe actual relay colo/country/latency |
 | `GET` / `POST` | `/api/playlists` | List / create playlists (`url` or `content`, `region`, optional `fallbackRegions`, `userAgent`, `referer`, `name`) |
 | `GET` / `PATCH` / `DELETE` | `/api/playlists/:id` | Detail+groups / update settings / delete |
@@ -184,14 +212,15 @@ All admin endpoints require the session cookie from `POST /api/auth/login` (`{"p
 | `POST` | `/api/playlists/:id/rotate-feed` | Issue a new feed key |
 | `GET` | `/api/playlists/:id/channels?search=&group=&limit=&offset=` | Paged channel list |
 | `GET` | `/api/playlists/:id/channels/:channelId/probe?region=` | Stream kind/region metadata for the player |
-| `PATCH` | `/api/channels/:id` | Set/clear per-channel `region` override (`null` clears) |
+| `PATCH` | `/api/channels/:id` | Set/clear per-channel `region` override and/or `enabled` boolean |
 
-Player-facing (feed key in path, no admin cookie):
+Player-facing (capability key in path, no admin cookie):
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET`/`HEAD` | `/f/:feedKey/playlist.m3u?region=` | Player M3U with relayed stream URLs |
-| `GET`/`HEAD` | `/f/:feedKey/s/:channelId?region=` | Primary stream relay (manifest rewrite or passthrough) |
+| `GET`/`HEAD` | `/all/:allFeedKey.m3u?region=` | Combined M3U of every enabled channel across all playlists |
+| `GET`/`HEAD` | `/f/:feedKey/playlist.m3u?region=` | Per-playlist M3U with relayed stream URLs (enabled channels only) |
+| `GET`/`HEAD` | `/f/:feedKey/s/:channelId?region=` | Primary stream relay (manifest rewrite or passthrough; 404 while disabled) |
 | `GET`/`HEAD` | `/f/:feedKey/r/:channelId?r=&u=&sig=` | Signed manifest child / segment / key relay |
 
 Unauthenticated non-API routes redirect to `/login`; unauthenticated API calls return `401`. Invalid feed keys return `404 Not found`.
