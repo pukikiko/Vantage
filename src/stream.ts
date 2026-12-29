@@ -20,6 +20,9 @@ import {
   type ChannelContextRow,
 } from "./db";
 import { isHlsManifestText, rewriteManifest } from "./hls";
+import { fetchBuffered } from "./plugins/kit";
+import { getPlugin, parsePluginUrl, parseStoredPluginOptions } from "./plugins";
+import type { PluginLocator, PluginStreamContext } from "./plugins/types";
 import {
   applyCors,
   BodyTooLargeError,
@@ -547,6 +550,58 @@ function methodNotAllowed(): Response {
 }
 
 // ---------------------------------------------------------------------------
+// Plugin stream plumbing
+// ---------------------------------------------------------------------------
+
+async function buildPluginStreamContext(params: {
+  request: Request;
+  env: Env;
+  url: URL;
+  row: ChannelContextRow;
+  locator: PluginLocator;
+  routing: ChannelRouting;
+  regions: RegionId[];
+  allowPrivate: boolean;
+  kind: "stream" | "resource";
+  resource: { targetUrl: string; region: RegionId } | null;
+  method: "GET" | "HEAD";
+}): Promise<PluginStreamContext> {
+  const { env, url, row, routing, regions, allowPrivate } = params;
+  const fallbackRegion = params.resource?.region ?? regions[0] ?? "auto";
+  return {
+    env,
+    request: params.request,
+    url,
+    method: params.method,
+    channel: row,
+    locator: params.locator,
+    pluginOptions: parseStoredPluginOptions(row.playlist_plugin_options),
+    routing,
+    regions,
+    region: fallbackRegion,
+    kind: params.kind,
+    resource: params.resource,
+    allowPrivate,
+    origin: url.origin,
+    feedKey: row.playlist_feed_key,
+    playlistId: row.playlist_id,
+    channelId: row.id,
+    signResourceUrl: async (targetUrl, region) =>
+      await buildSignedResourceUrl(env, {
+        origin: url.origin,
+        feedKey: row.playlist_feed_key,
+        playlistId: row.playlist_id,
+        channelId: row.id,
+        region,
+        targetUrl,
+      }),
+    fetchViaRegion: async (region, init) => await fetchViaRegion(env, region, init),
+    fetch: async (target, init, overrideRegions) =>
+      await fetchBuffered(env, overrideRegions ?? regions, target, init, allowPrivate),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
 
@@ -583,11 +638,36 @@ export async function handleFeedStreamRequest(
     return textResponse("Bad request", 400, {}, true);
   }
 
-  const check: UrlCheck = checkHttpUrl(row.source_url, allowPrivate);
-  if (!check.ok) return textResponse(`Channel URL is not allowed: ${check.error}`, 403, {}, true);
-
   const routing = routingFromRow(row);
   const regions = regionOrderFor(routing, regionParam && isRegionId(regionParam) ? regionParam : null);
+
+  const locator = parsePluginUrl(row.source_url);
+  if (locator) {
+    const plugin = getPlugin(locator.pluginId);
+    if (!plugin?.stream) return textResponse("Plugin unavailable for this channel", 502, {}, true);
+    const pluginCtx = await buildPluginStreamContext({
+      request,
+      env,
+      url,
+      row,
+      locator,
+      routing,
+      regions,
+      allowPrivate,
+      kind: "stream",
+      resource: null,
+      method,
+    });
+    try {
+      return await plugin.stream.handle(pluginCtx);
+    } catch (error) {
+      console.error("Plugin stream handler failed:", error);
+      return textResponse("Stream relay failed", 502, {}, true);
+    }
+  }
+
+  const check: UrlCheck = checkHttpUrl(row.source_url, allowPrivate);
+  if (!check.ok) return textResponse(`Channel URL is not allowed: ${check.error}`, 403, {}, true);
   const range = method === "GET" && shouldForwardRange(row.source_url) ? request.headers.get("range") : null;
   const headers = buildUpstreamHeaders({
     userAgent: routing.userAgent,
@@ -674,6 +754,32 @@ export async function handleFeedResourceRequest(
   if (!row || row.enabled === 0) return playlistNotFound();
 
   const routing = routingFromRow(row);
+
+  const locator = parsePluginUrl(row.source_url);
+  if (locator) {
+    const plugin = getPlugin(locator.pluginId);
+    if (!plugin?.stream) return textResponse("Plugin unavailable for this channel", 502, {}, true);
+    const pluginCtx = await buildPluginStreamContext({
+      request,
+      env,
+      url,
+      row,
+      locator,
+      routing,
+      regions: [region],
+      allowPrivate,
+      kind: "resource",
+      resource: { targetUrl, region },
+      method,
+    });
+    try {
+      return await plugin.stream.handle(pluginCtx);
+    } catch (error) {
+      console.error("Plugin resource handler failed:", error);
+      return textResponse("Stream relay failed", 502, {}, true);
+    }
+  }
+
   const range = method === "GET" && shouldForwardRange(targetUrl) ? request.headers.get("range") : null;
   const headers = buildUpstreamHeaders({
     userAgent: routing.userAgent,
@@ -718,11 +824,57 @@ export async function probeChannel(
   const row = await getChannelWithPlaylist(env.DB, playlistId, channelId);
   if (!row) return { ok: false, status: 404, error: "Channel not found" };
 
-  const check = checkHttpUrl(row.source_url, allowPrivate);
-  if (!check.ok) return { ok: false, status: 403, error: `Channel URL is not allowed: ${check.error}` };
-
   const routing = routingFromRow(row);
   const regions = regionOrderFor(routing, requestedRegion);
+
+  const locator = parsePluginUrl(row.source_url);
+  if (locator) {
+    const plugin = getPlugin(locator.pluginId);
+    if (!plugin?.stream) return { ok: false, status: 502, error: "Plugin unavailable for this channel" };
+    const synthetic = new URL(
+      `https://plugin.internal/f/${encodeURIComponent(row.playlist_feed_key)}/s/${encodeURIComponent(row.id)}${
+        requestedRegion ? `?region=${encodeURIComponent(requestedRegion)}` : ""
+      }`,
+    );
+    const pluginCtx = await buildPluginStreamContext({
+      request: new Request(synthetic.toString(), { method: "HEAD" }),
+      env,
+      url: synthetic,
+      row,
+      locator,
+      routing,
+      regions,
+      allowPrivate,
+      kind: "stream",
+      resource: null,
+      method: "HEAD",
+    });
+    try {
+      const response = await plugin.stream.handle(pluginCtx);
+      if (!response.ok) {
+        const message = (await response.text().catch(() => "")) || "Stream probe failed";
+        return { ok: false, status: 502, error: message.slice(0, 400) };
+      }
+      await response.body?.cancel().catch(() => undefined);
+      return {
+        ok: true,
+        data: {
+          kind: response.headers.get("x-stream-kind") || "unknown",
+          contentType: response.headers.get("content-type"),
+          region: response.headers.get("x-proxy-region") || regions[0] || "auto",
+          colo: response.headers.get("x-egress-cola") || null,
+          status: 200,
+          durationMs: Number(response.headers.get("x-proxy-duration-ms")) || 0,
+          attempts: [],
+        },
+      };
+    } catch (error) {
+      return { ok: false, status: 502, error: error instanceof Error ? error.message : "Stream probe failed" };
+    }
+  }
+
+  const check = checkHttpUrl(row.source_url, allowPrivate);
+  if (!check.ok) return { ok: false, status: 403, error: `Channel URL is not allowed: ${check.error}` };
   const headers = buildUpstreamHeaders({ userAgent: routing.userAgent, referer: routing.referer });
 
   try {

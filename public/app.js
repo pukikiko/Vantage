@@ -12,6 +12,7 @@
     regions: [],
     regionMap: new Map(),
     presets: [],
+    plugins: [],
     playlists: [],
     allFeed: null,
     selectedId: null,
@@ -93,6 +94,30 @@
 
   function isKnownRegion(id) {
     return state.regionMap.has(id);
+  }
+
+  function pluginById(id) {
+    return state.plugins.find((plugin) => plugin.id === id) || null;
+  }
+
+  function pluginNameOf(id) {
+    const plugin = pluginById(id);
+    return plugin ? plugin.name : id || "Plugin";
+  }
+
+  function pluginOptionsSummary(playlist) {
+    const plugin = playlist && playlist.pluginId ? pluginById(playlist.pluginId) : null;
+    if (!plugin) return "";
+    const values = playlist.pluginOptions || {};
+    const parts = [];
+    for (const field of plugin.options || []) {
+      const value = values[field.key] || field.default || "";
+      if (value) {
+        const choice = (field.choices || []).find((item) => item.value === value);
+        parts.push(`${field.label}: ${choice ? choice.label : value}`);
+      }
+    }
+    return parts.join(" · ");
   }
 
   function regionChip(id, extraClass) {
@@ -286,11 +311,17 @@
   async function init() {
     bindGlobalEvents();
     try {
-      const [config, list, allFeed] = await Promise.all([api("/api/config"), api("/api/playlists"), api("/api/all-feed")]);
+      const [config, list, allFeed, plugins] = await Promise.all([
+        api("/api/config"),
+        api("/api/playlists"),
+        api("/api/all-feed"),
+        api("/api/plugins").catch(() => ({ plugins: [] })),
+      ]);
       state.config = config;
       state.regions = config.regions || [];
       state.regionMap = new Map(state.regions.map((r) => [r.id, r]));
       state.presets = config.presets || [];
+      state.plugins = plugins.plugins || [];
       state.playlists = list.playlists || [];
       state.allFeed = allFeed || null;
       const saved = localStorage.getItem("vantage.selectedPlaylist");
@@ -553,9 +584,11 @@
     }
     const p = state.playlist;
     const source =
-      p.sourceType === "url" && p.sourceUrl
-        ? `<a class="meta-link" href="${esc(safeHttpUrl(p.sourceUrl) || "#")}" target="_blank" rel="noopener noreferrer" title="${esc(p.sourceUrl)}">${esc(hostOf(p.sourceUrl))}</a>`
-        : "Pasted M3U";
+      p.sourceType === "plugin"
+        ? `<span class="meta-link" title="${esc(pluginNameOf(p.pluginId))}">${esc(pluginNameOf(p.pluginId))} plugin</span>`
+        : p.sourceType === "url" && p.sourceUrl
+          ? `<a class="meta-link" href="${esc(safeHttpUrl(p.sourceUrl) || "#")}" target="_blank" rel="noopener noreferrer" title="${esc(p.sourceUrl)}">${esc(hostOf(p.sourceUrl))}</a>`
+          : "Pasted M3U";
     main.innerHTML = `<section class="workspace">
       <header class="page-head">
         <div class="page-head-copy">
@@ -682,18 +715,25 @@
         return `<button type="button" class="btn btn-secondary btn-sm" data-action="add-preset" data-preset="${esc(preset.id)}" ${busy || state.presetBusy ? "disabled" : ""}>${busy ? '<span class="spinner spinner-sm"></span> Adding…' : esc(preset.name)}</button>`;
       })
       .join("");
+    const pluginButtons = state.plugins
+      .filter((plugin) => plugin.providesChannels)
+      .map(
+        (plugin) =>
+          `<button type="button" class="btn btn-secondary btn-sm" data-action="open-add-plugin" data-plugin="${esc(plugin.id)}">${esc(plugin.name)} plugin</button>`,
+      )
+      .join("");
     return `<section class="empty-page">
       <h1>No playlists</h1>
-      <p class="empty-lede">Add an M3U playlist to get started.</p>
+      <p class="empty-lede">Add an M3U playlist or a plugin source to get started.</p>
       <div class="empty-actions">
         <button type="button" class="btn btn-primary" data-action="open-add">Add playlist</button>
       </div>
       ${
-        state.presets.length
+        state.presets.length || pluginButtons
           ? `<div class="quick-add">
               <span class="quick-add-label">Quick add</span>
-              <div class="quick-add-buttons">${presetButtons}</div>
-              <p class="hint">Quick add assigns the country-targeted region for each list.</p>
+              <div class="quick-add-buttons">${presetButtons}${pluginButtons}</div>
+              <p class="hint">Presets assign the country-targeted region for each list. Plugins resolve their own channels and streams.</p>
             </div>`
           : ""
       }
@@ -973,11 +1013,14 @@
     return parts.join("");
   }
 
-  function openPlaylistModal(mode) {
+  function openPlaylistModal(mode, options) {
     if (mode === "edit" && !state.playlist) return;
     if (state.modal) closeModal();
+    const opts = options || {};
     const editing = mode === "edit";
     const p = editing ? state.playlist : null;
+    const isPluginPlaylist = !!(p && p.sourceType === "plugin");
+    const channelPlugins = state.plugins.filter((plugin) => plugin.providesChannels);
     const lastRegion = (() => {
       try {
         return localStorage.getItem("vantage.lastRegion") || state.config.defaults.region || "auto";
@@ -988,7 +1031,8 @@
     const initialRegion = p ? p.region : lastRegion;
     const selectedFallbacks = new Set(p ? p.fallbackRegions || [] : []);
     selectedFallbacks.delete(initialRegion);
-    let sourceType = "url";
+    let sourceType = editing ? "url" : opts.pluginId ? "plugin" : "url";
+    let selectedPluginId = opts.pluginId || (channelPlugins[0] ? channelPlugins[0].id : "");
 
     const regionOptionsHtml = state.regions
       .map((r) => `<option value="${esc(r.id)}" ${r.id === initialRegion ? "selected" : ""}>${esc(r.name)} (${esc(r.code)})</option>`)
@@ -1001,17 +1045,40 @@
     <form id="playlistForm" class="form" novalidate>
       ${
         editing
-          ? `<p class="source-line">${p.sourceType === "url" ? esc(p.sourceUrl) : "Pasted M3U"}</p>`
+          ? `<p class="source-line">${
+              isPluginPlaylist
+                ? `${esc(pluginNameOf(p.pluginId))} plugin${pluginOptionsSummary(p) ? ` · ${esc(pluginOptionsSummary(p))}` : ""} · options fixed at creation`
+                : p.sourceType === "url"
+                  ? esc(p.sourceUrl)
+                  : "Pasted M3U"
+            }</p>`
           : `<div class="field">
-              <div class="seg-control" role="tablist" aria-label="Source type">
-                <button type="button" class="seg active" data-source="url" role="tab" aria-selected="true">M3U URL</button>
-                <button type="button" class="seg" data-source="text" role="tab" aria-selected="false">Paste M3U</button>
+              <div class="seg-control${channelPlugins.length ? " seg-3" : ""}" role="tablist" aria-label="Source type">
+                <button type="button" class="seg${sourceType === "url" ? " active" : ""}" data-source="url" role="tab" aria-selected="${sourceType === "url" ? "true" : "false"}">M3U URL</button>
+                <button type="button" class="seg${sourceType === "text" ? " active" : ""}" data-source="text" role="tab" aria-selected="${sourceType === "text" ? "true" : "false"}">Paste M3U</button>
+                ${
+                  channelPlugins.length
+                    ? `<button type="button" class="seg${sourceType === "plugin" ? " active" : ""}" data-source="plugin" role="tab" aria-selected="${sourceType === "plugin" ? "true" : "false"}">Plugin</button>`
+                    : ""
+                }
               </div>
-              <div id="sourceUrlWrap">
+              <div id="sourceUrlWrap"${sourceType === "url" ? "" : ' class="hidden"'}>
                 <input id="fUrl" class="input" type="url" placeholder="https://example.com/playlist.m3u" autocomplete="off" spellcheck="false">
               </div>
-              <div id="sourceTextWrap" class="hidden">
+              <div id="sourceTextWrap"${sourceType === "text" ? "" : ' class="hidden"'}>
                 <textarea id="fContent" class="input textarea" rows="6" placeholder="#EXTM3U&#10;#EXTINF:-1 group-title=&quot;News&quot;,Channel name&#10;https://example.com/stream.m3u8" spellcheck="false"></textarea>
+              </div>
+              <div id="pluginWrap"${sourceType === "plugin" ? "" : ' class="hidden"'}>
+                ${
+                  channelPlugins.length > 1
+                    ? `<div class="field">
+                        <label for="fPlugin">Plugin</label>
+                        <select id="fPlugin" class="input select">${channelPlugins.map((plugin) => `<option value="${esc(plugin.id)}" ${plugin.id === selectedPluginId ? "selected" : ""}>${esc(plugin.name)}</option>`).join("")}</select>
+                      </div>`
+                    : `<input id="fPlugin" type="hidden" value="${esc(selectedPluginId)}">`
+                }
+                <p class="hint" id="pluginDescription"></p>
+                <div id="pluginOptions" class="plugin-options"></div>
               </div>
             </div>`
       }
@@ -1024,7 +1091,7 @@
         <select id="fRegion" class="input select">${regionOptionsHtml}</select>
         <p class="hint" id="regionHint">${esc(regionOf(initialRegion).description || "")}</p>
       </div>
-      <details class="advanced" ${selectedFallbacks.size || (p && (p.userAgent || p.referer)) ? "open" : ""}>
+      <details class="advanced" ${selectedFallbacks.size || (p && !isPluginPlaylist && (p.userAgent || p.referer)) ? "open" : ""}>
         <summary>Failover and headers</summary>
         <div class="advanced-body">
           <div class="field">
@@ -1032,16 +1099,22 @@
             <div class="fallback-grid" id="fallbackGrid"></div>
             <p class="hint">Tried in order if the primary region fails.</p>
           </div>
-          <div class="two-col">
-            <div class="field">
-              <label for="fUa">User-Agent</label>
-              <input id="fUa" class="input" type="text" maxlength="500" placeholder="${esc(state.config.defaults.userAgent)}" value="${esc(p && p.userAgent ? p.userAgent : "")}">
-            </div>
-            <div class="field">
-              <label for="fRef">Referer</label>
-              <input id="fRef" class="input" type="url" maxlength="1500" placeholder="https://example.com/" value="${esc(p && p.referer ? p.referer : "")}">
-            </div>
-          </div>
+          ${
+            !isPluginPlaylist
+              ? `<div id="headerFieldsWrap"${sourceType === "plugin" ? ' class="hidden"' : ""}>
+                  <div class="two-col">
+                    <div class="field">
+                      <label for="fUa">User-Agent</label>
+                      <input id="fUa" class="input" type="text" maxlength="500" placeholder="${esc(state.config.defaults.userAgent)}" value="${esc(p && p.userAgent ? p.userAgent : "")}">
+                    </div>
+                    <div class="field">
+                      <label for="fRef">Referer</label>
+                      <input id="fRef" class="input" type="url" maxlength="1500" placeholder="https://example.com/" value="${esc(p && p.referer ? p.referer : "")}">
+                    </div>
+                  </div>
+                </div>`
+              : ""
+          }
         </div>
       </details>
       <div id="formError" class="form-error hidden" role="alert"></div>
@@ -1082,12 +1155,60 @@
       submitBtn.innerHTML = busy ? '<span class="spinner spinner-sm"></span> Working…' : defaultSubmitLabel();
     };
 
+    const pluginSelect = $("#fPlugin");
+    const pluginOptionsEl = $("#pluginOptions");
+    const pluginDescriptionEl = $("#pluginDescription");
+    const renderPluginOptions = () => {
+      if (!pluginOptionsEl) return;
+      const plugin = channelPlugins.find((item) => item.id === selectedPluginId) || null;
+      if (pluginDescriptionEl) pluginDescriptionEl.textContent = plugin ? plugin.description : "";
+      if (!plugin) {
+        pluginOptionsEl.innerHTML = "";
+        return;
+      }
+      pluginOptionsEl.innerHTML = (plugin.options || [])
+        .map((field) => {
+          const id = `opt_${field.key}`;
+          const def = field.default || "";
+          if (field.type === "select") {
+            const choices = field.choices || [];
+            return `<div class="field">
+              <label for="${esc(id)}">${esc(field.label)}${field.required ? "" : ' <span class="opt">optional</span>'}</label>
+              <select id="${esc(id)}" class="input select" data-plugin-option="${esc(field.key)}">${choices
+                .map(
+                  (choice) =>
+                    `<option value="${esc(choice.value)}" ${choice.value === def ? "selected" : ""}>${esc(choice.label)}</option>`,
+                )
+                .join("")}</select>
+              ${field.description ? `<p class="hint">${esc(field.description)}</p>` : ""}
+            </div>`;
+          }
+          return `<div class="field">
+            <label for="${esc(id)}">${esc(field.label)}${field.required ? "" : ' <span class="opt">optional</span>'}</label>
+            <input id="${esc(id)}" class="input" type="${field.type === "url" ? "url" : "text"}" data-plugin-option="${esc(field.key)}" value="${esc(def)}" placeholder="${esc(field.placeholder || "")}" maxlength="500" autocomplete="off" spellcheck="false">
+            ${field.description ? `<p class="hint">${esc(field.description)}</p>` : ""}
+          </div>`;
+        })
+        .join("");
+    };
+    if (pluginSelect && pluginSelect.tagName === "SELECT") {
+      selectedPluginId = pluginSelect.value || selectedPluginId;
+      pluginSelect.addEventListener("change", () => {
+        selectedPluginId = pluginSelect.value;
+        renderPluginOptions();
+      });
+    }
+    renderPluginOptions();
+
     if (!editing) {
       const urlWrap = $("#sourceUrlWrap");
       const textWrap = $("#sourceTextWrap");
+      const pluginWrap = $("#pluginWrap");
+      const headerWrap = $("#headerFieldsWrap");
       $$(".seg", form).forEach((btn) => {
         btn.addEventListener("click", () => {
-          sourceType = btn.dataset.source === "text" ? "text" : "url";
+          const next = btn.dataset.source;
+          sourceType = next === "text" ? "text" : next === "plugin" ? "plugin" : "url";
           $$(".seg", form).forEach((other) => {
             const on = other.dataset.source === sourceType;
             other.classList.toggle("active", on);
@@ -1095,6 +1216,8 @@
           });
           urlWrap.classList.toggle("hidden", sourceType !== "url");
           textWrap.classList.toggle("hidden", sourceType !== "text");
+          if (pluginWrap) pluginWrap.classList.toggle("hidden", sourceType !== "plugin");
+          if (headerWrap) headerWrap.classList.toggle("hidden", sourceType === "plugin");
           if (!submitBtn.disabled) setBusy(false);
         });
       });
@@ -1117,9 +1240,8 @@
       const name = ($("#fName").value || "").trim();
       const region = regionSelect.value || "auto";
       const fallbackRegions = $$('input[type="checkbox"]:checked', fallbackGrid).map((cb) => cb.value);
-      const userAgent = ($("#fUa").value || "").trim();
-      const referer = ($("#fRef").value || "").trim();
-      const payload = { name: name || undefined, region, fallbackRegions, userAgent: userAgent || null, referer: referer || null };
+      const pluginMode = editing ? isPluginPlaylist : sourceType === "plugin";
+      const payload = { name: name || undefined, region, fallbackRegions };
 
       if (editing) {
         if (!name) {
@@ -1127,6 +1249,20 @@
           $("#fName").focus();
           return;
         }
+      } else if (sourceType === "plugin") {
+        const plugin = channelPlugins.find((item) => item.id === selectedPluginId);
+        if (!plugin) {
+          showError("Choose a plugin.");
+          return;
+        }
+        const pluginOptions = {};
+        $$("[data-plugin-option]", pluginOptionsEl || form).forEach((input) => {
+          const key = input.dataset.pluginOption;
+          const value = (input.value || "").trim();
+          if (value) pluginOptions[key] = value;
+        });
+        payload.plugin = plugin.id;
+        payload.options = pluginOptions;
       } else if (sourceType === "url") {
         const url = ($("#fUrl").value || "").trim();
         if (!url) {
@@ -1149,14 +1285,16 @@
         }
         payload.content = content;
       }
-      if (referer && !safeHttpUrl(referer)) {
-        showError("Referer must be a valid http:// or https:// URL.");
-        $("#fRef").focus();
-        return;
-      }
-      if (editing) {
-        delete payload.url;
-        delete payload.content;
+      if (!pluginMode) {
+        const userAgent = ($("#fUa") ? $("#fUa").value : "").trim();
+        const referer = ($("#fRef") ? $("#fRef").value : "").trim();
+        if (referer && !safeHttpUrl(referer)) {
+          showError("Referer must be a valid http:// or https:// URL.");
+          if ($("#fRef")) $("#fRef").focus();
+          return;
+        }
+        payload.userAgent = userAgent || null;
+        payload.referer = referer || null;
       }
 
       setBusy(true);
@@ -1859,6 +1997,9 @@
           break;
         case "open-add":
           openPlaylistModal("add");
+          break;
+        case "open-add-plugin":
+          openPlaylistModal("add", { pluginId: actionEl.dataset.plugin });
           break;
         case "open-edit":
           openPlaylistModal("edit");

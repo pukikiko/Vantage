@@ -1,11 +1,73 @@
 // Local fake IPTV origin used by the integration tests. It runs in Node on a
 // loopback port so Durable Objects can make real HTTP requests to it from the
 // workerd test runtime (including regional relay behavior and range requests).
+import { createCipheriv } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { UPSTREAM_ORIGIN, UPSTREAM_PORT } from "./constants";
 
 let requestLog: Array<{ method: string; url: string; path: string; headers: Record<string, string | string[] | undefined> }> = [];
 const counters = new Map<string, number>();
+let dembedTokens = new Set<string>();
+
+function encodeEconfig(json: string): string {
+  const inner = Buffer.from(json, "utf8").toString("base64");
+  const part = inner.length / 4;
+  const q = [0, 1, 2, 3].map((i) => inner.slice(i * part, (i + 1) * part));
+  const order = [2, 0, 3, 1] as const;
+  const pieces = order.map((idx) => Buffer.from(q[idx]!, "ascii").toString("base64"));
+  const chunks = pieces.map((piece) => piece.slice(0, 3) + "x" + piece.slice(3));
+  return Buffer.from(chunks.join(""), "ascii").toString("base64");
+}
+
+function dlhdEconfigHtml(streamUrl: string): string {
+  const econfig = encodeEconfig(
+    JSON.stringify({ stream_url: streamUrl, stream_url_nop2p: streamUrl, p2p: false, url_nop2p: true }),
+  );
+  return `<html><body><script>window._econfig = '${econfig}';</script></body></html>`;
+}
+
+function tsPackets(label: string, packets = 4): Buffer {
+  const data = Buffer.alloc(188 * packets, 0x47);
+  data.write(label, 4, "utf8");
+  return data;
+}
+
+function webpWithExifTs(ts: Buffer): Buffer {
+  const payload = ts;
+  const riff = Buffer.alloc(12);
+  riff.write("RIFF", 0);
+  riff.writeUInt32LE(4 + 8 + payload.length + (payload.length % 2), 4);
+  riff.write("WEBP", 8);
+  const chunk = Buffer.alloc(8);
+  chunk.write("EXIF", 0);
+  chunk.writeUInt32LE(payload.length, 4);
+  const pad = payload.length % 2 ? Buffer.from([0]) : Buffer.alloc(0);
+  return Buffer.concat([riff, chunk, payload, pad]);
+}
+
+function pngWithIendTs(ts: Buffer): Buffer {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrLen = Buffer.alloc(4);
+  ihdrLen.writeUInt32BE(13, 0);
+  const ihdrType = Buffer.from("IHDR");
+  const ihdrData = Buffer.alloc(13);
+  ihdrData.writeUInt32BE(1, 0);
+  ihdrData.writeUInt32BE(1, 4);
+  ihdrData[8] = 8;
+  ihdrData[9] = 2;
+  const crc = Buffer.alloc(4);
+  const iendLen = Buffer.alloc(4);
+  const iendType = Buffer.from("IEND");
+  return Buffer.concat([signature, ihdrLen, ihdrType, ihdrData, crc, iendLen, iendType, crc, ts]);
+}
+
+function encryptHubConfig(config: unknown): { cipher: string; key: string; iv: string } {
+  const key = Buffer.alloc(32, 7);
+  const iv = Buffer.alloc(16, 3);
+  const cipher = createCipheriv("aes-256-cbc", key, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(config), "utf8"), cipher.final()]);
+  return { cipher: encrypted.toString("base64"), key: key.toString("base64"), iv: iv.toString("base64") };
+}
 
 function bump(key: string): number {
   const next = (counters.get(key) ?? 0) + 1;
@@ -151,6 +213,7 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
   if (path === "/__reset") {
     requestLog = [];
     counters.clear();
+    dembedTokens = new Set();
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -196,6 +259,213 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
       `fl=test\nh=www.cloudflare.com\nip=203.0.113.10\nts=${Math.floor(Date.now() / 1000)}\ncolo=${colo}\nloc=${loc}\n`,
       { "content-type": "text/plain" },
     );
+    return;
+  }
+
+  // ---- DaddyLive plugin fake upstream ----
+  if (path === "/24-7-channels.php") {
+    send(
+      res,
+      200,
+      `<!doctype html><html><body>
+        <a class="card" href="/watch.php?id=101"><div class="card__title">Alpha Sports</div></a>
+        <a class="card" href="/watch.php?id=102"><div class="card__title">Beta News</div></a>
+        <a class="card" href="/watch.php?id=103"><div class="card__title">Cast Sports</div></a>
+        <a class="card" href="/watch.php?id=104"><div class="card__title">Offline Channel</div></a>
+        <a class="card" href="/watch.php?id=106"><div class="card__title">Retry News</div></a>
+        <a class="card" href="/watch.php?id=107"><div class="card__title">Big Brother Live</div></a>
+      </body></html>`,
+      { "content-type": "text/html; charset=utf-8" },
+    );
+    return;
+  }
+  if (path === "/api/playlist-token") {
+    const slug = url.searchParams.get("slug") ?? "";
+    if (!slug) {
+      send(res, 400, "slug required", { "content-type": "text/plain" });
+      return;
+    }
+    const token = `dembed-tok-${bump("dembed-token")}`;
+    dembedTokens.add(token);
+    sendJson(res, 200, { token, ttl: 120 });
+    return;
+  }
+  if (path === "/cdn/dembed/index.m3u8" || path === "/cdn/dembed/variant.m3u8") {
+    const token = url.searchParams.get("t") ?? "";
+    if (!dembedTokens.has(token)) {
+      send(res, 403, "token required", { "content-type": "text/plain" });
+      return;
+    }
+    if (path.endsWith("index.m3u8")) {
+      send(
+        res,
+        200,
+        `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=900000\nvariant.m3u8\n`,
+        { "content-type": "application/vnd.apple.mpegurl" },
+      );
+    } else {
+      send(
+        res,
+        200,
+        `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z\n#EXTINF:6.0,\nseg1.ts\n#EXTINF:6.0,\nseg2.ts\n#EXTINF:6.0,\nseg3.ts\n`,
+        { "content-type": "application/vnd.apple.mpegurl" },
+      );
+    }
+    return;
+  }
+  {
+    const seg = /^\/cdn\/dembed\/(seg[123])\.ts$/.exec(path);
+    if (seg) {
+      sendMedia(req, res, tsPackets(`DEMB${seg[1]!.slice(3)}`), "video/mp2t");
+      return;
+    }
+  }
+  {
+    const player = /^\/(stream|cast|watch|plus|casting|player|hub)\/stream-(\d+)\.php$/.exec(path);
+    if (player) {
+      const server = player[1]!;
+      const id = Number(player[2]);
+      const origin = UPSTREAM_ORIGIN;
+      if (id === 101 && server === "stream") {
+        if (req.headers.referer !== `${origin}/watch.php?id=101`) {
+          send(res, 403, "bad referer", { "content-type": "text/plain" });
+          return;
+        }
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/dembed-101.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      if (id === 102 && server === "stream") {
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/tiestep-102.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      if (id === 103 && server === "cast") {
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/cast-103.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      if (id === 106 && server === "stream") {
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/retry-106.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      if (id === 107 && server === "hub") {
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/hub-107.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      send(res, 200, "<html><body>no embed here</body></html>", { "content-type": "text/html" });
+      return;
+    }
+  }
+  if (path === "/embed/dembed-101.html") {
+    send(
+      res,
+      200,
+      `<html><body><script>const SRC = "${UPSTREAM_ORIGIN}/cdn/dembed/index.m3u8";\nconst EDGE = "${UPSTREAM_ORIGIN}";\nconst CHANNEL = "slug101";</script></body></html>`,
+      { "content-type": "text/html" },
+    );
+    return;
+  }
+  if (path === "/embed/tiestep-102.html") {
+    send(res, 200, dlhdEconfigHtml(`${UPSTREAM_ORIGIN}/cdn/tiestep/stream.m3u8`), { "content-type": "text/html" });
+    return;
+  }
+  if (path === "/embed/cast-103.html") {
+    send(res, 200, dlhdEconfigHtml(`${UPSTREAM_ORIGIN}/cdn/cast103/master.m3u8`), { "content-type": "text/html" });
+    return;
+  }
+  if (path === "/embed/retry-106.html") {
+    send(res, 200, dlhdEconfigHtml(`${UPSTREAM_ORIGIN}/cdn/retry/stream.m3u8`), { "content-type": "text/html" });
+    return;
+  }
+  if (path === "/embed/hub-107.html") {
+    const encrypted = encryptHubConfig({
+      apiUrl: `${UPSTREAM_ORIGIN}/api/hub`,
+      baseUrl: `${UPSTREAM_ORIGIN}/cdn/webm`,
+      streamId: "webm-stream",
+      initialToken: "tok",
+      initialCode: "code",
+      initialVideoUrl: `${UPSTREAM_ORIGIN}/cdn/webm/stream.webm`,
+    });
+    send(
+      res,
+      200,
+      `<html><body><script>const ENCRYPTED_CONFIG = { cipher: '${encrypted.cipher}', key: '${encrypted.key}', iv: '${encrypted.iv}' };</script></body></html>`,
+      { "content-type": "text/html" },
+    );
+    return;
+  }
+  if (path === "/cdn/tiestep/stream.m3u8") {
+    if (bump("tiestep-playlist") === 1) {
+      send(res, 200, `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-plain.ts\n`, {
+        "content-type": "application/vnd.apple.mpegurl",
+      });
+    } else {
+      send(
+        res,
+        200,
+        `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-plain.ts\n#EXTINF:6.0,\nseg-webp.ts\n#EXTINF:6.0,\nseg-png.ts\n`,
+        { "content-type": "application/vnd.apple.mpegurl" },
+      );
+    }
+    return;
+  }
+  if (path === "/cdn/tiestep/seg-plain.ts") {
+    sendMedia(req, res, tsPackets("PLAIN"), "video/mp2t");
+    return;
+  }
+  if (path === "/cdn/tiestep/seg-webp.ts") {
+    sendMedia(req, res, webpWithExifTs(tsPackets("WEBP1")), "image/webp");
+    return;
+  }
+  if (path === "/cdn/tiestep/seg-png.ts") {
+    sendMedia(req, res, pngWithIendTs(tsPackets("PNGIX")), "image/png");
+    return;
+  }
+  if (path === "/cdn/cast103/master.m3u8") {
+    send(res, 200, `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nvariant.m3u8\n`, {
+      "content-type": "application/vnd.apple.mpegurl",
+    });
+    return;
+  }
+  if (path === "/cdn/cast103/variant.m3u8") {
+    send(res, 200, `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-a.ts\n#EXTINF:6.0,\nseg-b.ts\n`, {
+      "content-type": "application/vnd.apple.mpegurl",
+    });
+    return;
+  }
+  if (path === "/cdn/cast103/seg-a.ts") {
+    sendMedia(req, res, tsPackets("CASTA"), "video/mp2t");
+    return;
+  }
+  if (path === "/cdn/cast103/seg-b.ts") {
+    sendMedia(req, res, tsPackets("CASTB"), "video/mp2t");
+    return;
+  }
+  if (path === "/cdn/retry/stream.m3u8") {
+    if (bump("retry-playlist") === 1) {
+      send(res, 403, "forbidden", { "content-type": "text/plain" });
+      return;
+    }
+    const segments = Array.from({ length: 6 }, (_, i) => `#EXTINF:6.0,\nseg.ts?i=${i + 1}`).join("\n");
+    send(res, 200, `#EXTM3U\n#EXT-X-TARGETDURATION:6\n${segments}\n`, {
+      "content-type": "application/vnd.apple.mpegurl",
+    });
+    return;
+  }
+  if (path === "/cdn/retry/seg.ts") {
+    sendMedia(req, res, tsPackets("RETRY"), "video/mp2t");
+    return;
+  }
+  if (path === "/cdn/webm/stream.webm") {
+    send(res, 200, Buffer.from("WEBM-DATA-" + "x".repeat(512)), { "content-type": "video/webm" });
     return;
   }
 

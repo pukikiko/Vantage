@@ -1223,6 +1223,21 @@ textarea:focus-visible {
   background: var(--input);
 }
 
+.seg-control.seg-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+#pluginDescription {
+  margin: 0;
+}
+
+.plugin-options {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  margin-top: 4px;
+}
+
 .seg {
   height: 28px;
   border: 0;

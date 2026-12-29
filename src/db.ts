@@ -25,7 +25,9 @@ export const SCHEMA_STATEMENTS: string[] = [
     last_refreshed_at TEXT,
     last_error TEXT,
     last_egress_region TEXT,
-    last_egress_colo TEXT
+    last_egress_colo TEXT,
+    plugin_id TEXT,
+    plugin_options TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS channels (
     id TEXT PRIMARY KEY,
@@ -63,14 +65,28 @@ export const SCHEMA_STATEMENTS: string[] = [
 ];
 
 const schemaReady = new WeakSet<D1Database>();
+const schemaInflight = new WeakMap<D1Database, Promise<void>>();
 
 /**
  * Create tables on first use and apply additive column changes to existing
  * databases. Doing this lazily means a fresh deploy works immediately after
- * Wrangler provisions D1, without a separate migration step.
+ * Wrangler provisions D1, without a separate migration step. Concurrent first
+ * requests share one initialization promise so column migrations never race.
  */
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady.has(db)) return;
+  let pending = schemaInflight.get(db);
+  if (!pending) {
+    pending = initSchema(db).catch((error) => {
+      schemaInflight.delete(db);
+      throw error;
+    });
+    schemaInflight.set(db, pending);
+  }
+  await pending;
+}
+
+async function initSchema(db: D1Database): Promise<void> {
   await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
 
   // Existing databases created before channel enable/disable need the column
@@ -79,6 +95,17 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   const hasEnabled = (columns.results ?? []).some((column) => column.name === "enabled");
   if (!hasEnabled) {
     await db.prepare("ALTER TABLE channels ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1").run();
+  }
+
+  // Plugin-backed playlists store their plugin id and JSON options on the
+  // playlist row. Additive columns keep existing databases working.
+  const playlistColumns = await db.prepare("PRAGMA table_info(playlists)").all<{ name: string }>();
+  const playlistColumnNames = new Set((playlistColumns.results ?? []).map((column) => column.name));
+  if (!playlistColumnNames.has("plugin_id")) {
+    await db.prepare("ALTER TABLE playlists ADD COLUMN plugin_id TEXT").run();
+  }
+  if (!playlistColumnNames.has("plugin_options")) {
+    await db.prepare("ALTER TABLE playlists ADD COLUMN plugin_options TEXT").run();
   }
 
   schemaReady.add(db);
@@ -121,6 +148,8 @@ export interface PlaylistRow {
   last_error: string | null;
   last_egress_region: string | null;
   last_egress_colo: string | null;
+  plugin_id: string | null;
+  plugin_options: string | null;
 }
 
 export interface ChannelRow {
@@ -144,6 +173,9 @@ export interface ChannelContextRow extends ChannelRow {
   playlist_fallback_regions: string;
   playlist_user_agent: string | null;
   playlist_referer: string | null;
+  playlist_feed_key: string;
+  playlist_plugin_id: string | null;
+  playlist_plugin_options: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,12 +192,28 @@ export function normalizeChannelOverride(value: string | null | undefined): Regi
 
 export function playlistToJson(row: PlaylistRow) {
   const region = normalizePlaylistRegion(row);
+  const pluginId = row.plugin_id || null;
+  let pluginOptions: Record<string, string> = {};
+  if (pluginId && row.plugin_options) {
+    try {
+      const parsed = JSON.parse(row.plugin_options) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof value === "string") pluginOptions[key] = value;
+        }
+      }
+    } catch {
+      pluginOptions = {};
+    }
+  }
   return {
     id: row.id,
     name: row.name,
     feedKey: row.feed_key,
-    sourceType: row.source_type,
-    sourceUrl: row.source_url,
+    sourceType: pluginId ? ("plugin" as const) : row.source_type,
+    sourceUrl: pluginId ? null : row.source_url,
+    pluginId,
+    pluginOptions: pluginId ? pluginOptions : null,
     region,
     fallbackRegions: parseStoredFallbacks(row.fallback_regions, region),
     userAgent: row.user_agent,
@@ -310,7 +358,10 @@ export async function getChannelWithPlaylist(
               p.region AS playlist_region,
               p.fallback_regions AS playlist_fallback_regions,
               p.user_agent AS playlist_user_agent,
-              p.referer AS playlist_referer
+              p.referer AS playlist_referer,
+              p.feed_key AS playlist_feed_key,
+              p.plugin_id AS playlist_plugin_id,
+              p.plugin_options AS playlist_plugin_options
        FROM channels c
        JOIN playlists p ON p.id = c.playlist_id
        WHERE c.playlist_id = ? AND c.id = ?`,
@@ -326,7 +377,10 @@ export async function getChannelById(db: D1Database, channelId: string): Promise
               p.region AS playlist_region,
               p.fallback_regions AS playlist_fallback_regions,
               p.user_agent AS playlist_user_agent,
-              p.referer AS playlist_referer
+              p.referer AS playlist_referer,
+              p.feed_key AS playlist_feed_key,
+              p.plugin_id AS playlist_plugin_id,
+              p.plugin_options AS playlist_plugin_options
        FROM channels c
        JOIN playlists p ON p.id = c.playlist_id
        WHERE c.id = ?`,

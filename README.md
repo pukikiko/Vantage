@@ -8,6 +8,7 @@ Everything is private by default:
 - **Player feed URLs** use a 256-bit per-playlist feed key embedded in the URL. They work without the admin cookie and can be rotated independently.
 - **One combined M3U** (`/all/<allFeedKey>.m3u`) contains every enabled channel from every ingested playlist and has its own rotatable key.
 - **Per-channel enable/disable** controls which channels appear in client playlists and whether their relays respond. Channels start enabled, and state survives playlist refreshes.
+- **Plugins** extend Vantage with new channel sources and stream resolvers. A built-in [DaddyLive plugin](#daddylive-plugin) resolves dlive/DLHD channels to playable HLS without leaving Vantage.
 - **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
 - **Public pages** (sign-in) contain no description of what the application does.
 
@@ -113,6 +114,42 @@ For an extra layer, put Cloudflare Access in front of the Worker and configure a
 - **Security**: only `http(s)` URLs; loopback/private/local hosts are blocked in production (`ALLOW_PRIVATE_HOSTS=true` opts in for local dev). Request bodies and playlists are capped at 5 MB, channels at 20,000 per playlist. `Set-Cookie` from upstreams is stripped and CORS headers are normalized.
 - **Refresh**: refreshes preserve the old channel list if upstream fails and surface the error in the dashboard. On success, channels that still exist keep their ID, enabled state and region override; new channels get fresh IDs and start enabled. Player M3U feeds always reflect the latest channel data.
 
+## Plugins
+
+Plugins are trusted TypeScript modules bundled with the Worker and registered in `src/plugins/index.ts`. They cannot be uploaded at runtime; installing a plugin means adding code under `src/plugins/` and deploying. A plugin can contribute:
+
+- **A channel source** (`listChannels`): returns channels to store as a plugin-backed playlist. The playlist then behaves like any other playlist — player M3U URL, combined M3U, channel search/groups, enable/disable, region overrides, refresh with state preservation, and `?region=` forcing all work unchanged.
+- **A stream handler** (`stream.handle`): relays channels whose `source_url` is `plugin://<pluginId>/...`. It receives region-aware fetch helpers, the requested egress region order, and a `signResourceUrl(target, region)` helper for minting Vantage `/r/` child relay URLs, so plugin streams keep Vantage's regional egress, HMAC-signed child URLs, CORS and disable semantics.
+
+```ts
+// src/plugins/types.ts (simplified)
+interface VantagePlugin {
+  meta: { id: string; name: string; version: string; description: string; options: PluginOptionField[] };
+  listChannels?(ctx: PluginListContext): Promise<PluginListResult>;
+  stream?: { handle(ctx: PluginStreamContext): Promise<Response> };
+}
+```
+
+`listChannels` returns `{ key, name, groupTitle, tvgId?, tvgLogo?, url }` entries. `url` is either an ordinary `http(s)` stream URL or a `plugin://<id>/...` locator handled by the plugin. Option fields are declared in `meta.options` (`text`, `url` with http/https validation, or `select` with fixed choices), validated server-side on playlist creation, and shown automatically in the dashboard's **Add playlist → Plugin** tab. Plugin options are fixed at creation; create a new playlist to change them.
+
+`src/plugins/kit.ts` provides shared helpers: `fetchBuffered` (region-chain fetch with failover and per-region attempt diagnostics), `pluginProxyHeaders` (CORS, `X-Proxy-Region`, `X-Egress-Cola`, `X-Stream-Kind`, `X-Proxy-Duration-Ms`), and `pluginTextResponse`. The stream handler should emit those headers so probes and the dashboard player can read the stream kind and actual relay region.
+
+### DaddyLive plugin
+
+The built-in `daddylive` plugin ports [Lunatic16/daddylive-stream-resolver](https://github.com/Lunatic16/daddylive-stream-resolver) into the Worker runtime:
+
+- **Channels**: `GET <base>/24-7-channels.php` is parsed into channels (id, name) and grouped/sorted with the upstream project's classifier (Sports/News/Entertainment/Movies/Kids/Documentary/Music/Live Cams/18+ groups, English-speaking regions first).
+- **Resolve**: player-server page → embed iframe chain (including wikisport/blogger hops) → pure-TypeScript extractors for all known embed families (dembed, tiestep `_econfig`, epiembeds, hub AES-CBC config, livelive24/WebM, wideiptv, cdnlivetv, igniteandship, daddy3, matchora, ehgembxe). Base64 and AES-CBC use Web APIs, and zlib/gzip decompression uses `DecompressionStream` instead of Node APIs.
+- **Fallback**: each channel stores a preferred player (`PLAYER 1`–`PLAYER 7`, default `stream`). If resolving or fetching the playlist fails, the plugin cascades through the remaining players and promotes the working session under the preferred key. If a resolved playlist fetch gets `401`/`403`, the dembed token is invalidated, the session is refreshed once (from the cached embed, then the player page) and the request is retried.
+- **Sessions**: resolved sessions (playable URL, referer, family metadata, expiry, actual player) are cached in memory and in D1 `settings` under `plugin:daddylive:session:<channel>:<player>`, so Worker isolates share them. Wideiptv sessions refresh their token before re-resolving.
+- **Relay**: HLS manifests are fetched through the channel's egress region and rewritten into Vantage signed `/r/` URLs; `#EXT-X-PROGRAM-DATE-TIME` lines are removed. Dembed edges get a freshly minted playlist `t=` token per fetch, stub media playlists are refetched once, and WebP/PNG polyglot segments (`EXIF`, `IEND`, `iTXt` payloads, `KWP1`/`kwLn` pixel-packed, `TIKTIKPX` pixel payloads, raw markers) are unwrapped to MPEG-TS. Hub/livelive24 WebM sessions stream through directly.
+- **Options**:
+  - `server` — preferred player: `stream` (default), `cast`, `watch`, `plus`, `casting`, `player`, `hub`.
+  - `baseUrl` — optional upstream origin override (default `https://thedaddy.li`; the site redirects to its current mirror). Private/localhost bases are rejected in production.
+- **Behaviour**: first tune of a channel can take a few seconds while failing players cascade before a working one is found; subsequent requests reuse the cached session. Player streams still respect playlist/channel region overrides and `?region=`. Disabled plugin channels return `404` from `/s/` and `/r/` and disappear from all M3Us like any other channel.
+
+DaddyLive upstream pages, embed encryption and CDN rules are third-party and can change without notice. If player pages move, set the playlist's **Upstream base URL** option when creating the plugin playlist. Use this plugin only in accordance with the laws and terms of service that apply to you.
+
 ## Requirements
 
 - Cloudflare account with Workers and D1 (the free plan works; Durable Objects on SQLite are available on the free plan).
@@ -136,7 +173,7 @@ Local Wrangler has no real Cloudflare colos, so region hints and `jp`/`kr` pools
 npm run check   # tsc --noEmit + vitest (unit + integration in workerd)
 ```
 
-Integration tests run the Worker in workerd with real D1 + Durable Objects, and a loopback fake IPTV origin (`test/global-setup.ts`) serving HLS playlists, keys, segments with ranges, redirects, header-gated channels, flaky regions and a deterministic trace endpoint that simulates `apac-ne` pool placement (NRT/JP misses before ICN/KR).
+Integration tests run the Worker in workerd with real D1 + Durable Objects, and a loopback fake IPTV origin (`test/global-setup.ts`) serving HLS playlists, keys, segments with ranges, redirects, header-gated channels, flaky regions, a deterministic trace endpoint that simulates `apac-ne` pool placement (NRT/JP misses before ICN/KR), and a fake DaddyLive upstream (channel list, player/embed pages, dembed token minting, `_econfig`/hub fixtures, WebP/PNG-wrapped segments, 401/403 retry, player-server fallback). Plugin unit tests cover the decrypt extractors, base64/AES helpers and every segment unwrapper.
 
 ## Deploy
 
@@ -203,11 +240,12 @@ All admin endpoints require the session cookie from `POST /api/auth/login` (`{"p
 | `POST` | `/api/auth/logout` | Clear session cookie |
 | `GET` | `/api/auth/session` | `{configured, authenticated}` |
 | `GET` | `/api/config` | Regions, presets, limits, defaults |
+| `GET` | `/api/plugins` | Installed plugins with metadata, option schema and capabilities |
 | `GET` | `/api/all-feed` | Combined-feed key, path, enabled/total channel counts and playlist count |
 | `POST` | `/api/all-feed/rotate` | Issue a new combined-feed key |
 | `GET` | `/api/regions/probe?region=jp` | Probe actual relay colo/country/latency |
-| `GET` / `POST` | `/api/playlists` | List / create playlists (`url` or `content`, `region`, optional `fallbackRegions`, `userAgent`, `referer`, `name`) |
-| `GET` / `PATCH` / `DELETE` | `/api/playlists/:id` | Detail+groups / update settings / delete |
+| `GET` / `POST` | `/api/playlists` | List / create playlists. Provide exactly one source: `url`, `content`, or `plugin` (plus optional `options` object for plugin playlists); also accepts `region`, `fallbackRegions`, `userAgent`, `referer`, `name` |
+| `GET` / `PATCH` / `DELETE` | `/api/playlists/:id` | Detail+groups / update settings (`pluginOptions` are fixed at creation) / delete |
 | `POST` | `/api/playlists/:id/refresh` | Re-fetch and re-parse |
 | `POST` | `/api/playlists/:id/rotate-feed` | Issue a new feed key |
 | `GET` | `/api/playlists/:id/channels?search=&group=&limit=&offset=` | Paged channel list |
@@ -241,8 +279,13 @@ src/
   http.ts      URL safety, response helpers, base64url
   regions.ts   Region catalog + validation
   env.ts       Bindings and constants
+  plugins/
+    types.ts   Plugin contracts (channel source + stream handler contexts)
+    kit.ts     Shared plugin fetch/response helpers
+    index.ts   Plugin registry, plugin:// URL parser, option validation
+    daddylive/ Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, HLS relay, unwrap)
 public/        Minimal dashboard (vanilla HTML/CSS/JS), fonts, vendored players
-migrations/    Optional explicit D1 migration (runtime lazy schema matches it)
+migrations/    Optional explicit D1 migrations (runtime lazy schema matches them)
 test/          Unit + workerd integration tests and fake upstream
 scripts/       Vendor copy script
 wrangler.jsonc Worker config (assets gated via run_worker_first, DO + D1 bindings)
@@ -254,5 +297,7 @@ Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) (Apach
 
 - Location hints and the JP/KR pool are best effort, not guarantees of egress country.
 - No server-side transcoding; unsupported codecs/containers must be played by a compatible client.
+- Plugins are compiled into the Worker; there is no remote plugin marketplace or dynamic code loading.
+- The DaddyLive plugin depends on third-party upstream pages and CDNs; when they change, its extractors or fallback order may need updating. Its first channel tune can take several seconds while failing players cascade; later requests reuse the cached session.
 - No DVR/EPG/catch-up features.
 - Live stream playback in browsers depends on hls.js/mpegts.js and codec support; use VLC or another player for anything the browser can't decode.

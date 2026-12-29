@@ -78,6 +78,18 @@ import {
   suggestPlaylistName,
   type ParsedChannel,
 } from "./m3u";
+import { fetchBuffered } from "./plugins/kit";
+import {
+  getPlugin,
+  listPlugins,
+  parsePluginUrl,
+  parseStoredPluginOptions,
+  PluginConfigError,
+  pluginSourceUrl,
+  pluginSummaries,
+  validatePluginOptions,
+} from "./plugins";
+import type { PluginChannel, PluginListContext, PluginListResult, VantagePlugin } from "./plugins/types";
 import {
   buildRegionOrder,
   DEFAULT_REGION,
@@ -629,6 +641,123 @@ async function loadFromUrl(
   throw new ApiProblem(502, `Could not load playlist — ${formatAttempts(attempts)}`, { attempts });
 }
 
+/** Normalize and validate the channel list returned by a plugin. */
+function normalizePluginChannels(
+  plugin: VantagePlugin,
+  raw: PluginChannel[],
+  allowPrivate: boolean,
+): { channels: ParsedChannel[]; skipped: number } {
+  const channels: ParsedChannel[] = [];
+  let skipped = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      skipped++;
+      continue;
+    }
+    const name =
+      typeof item.name === "string"
+        ? item.name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 300)
+        : "";
+    if (!name) {
+      skipped++;
+      continue;
+    }
+    const rawUrl = typeof item.url === "string" ? item.url.trim() : "";
+    let url: string | null = null;
+    if (rawUrl.startsWith("plugin://")) {
+      const locator = parsePluginUrl(rawUrl);
+      if (locator && getPlugin(locator.pluginId)?.stream) url = rawUrl;
+    } else {
+      const check = checkHttpUrl(rawUrl, allowPrivate);
+      url = check.ok && check.url ? check.url.toString() : null;
+    }
+    if (!url) {
+      throw new ApiProblem(502, `${plugin.meta.name} returned an invalid stream URL for channel "${name}"`);
+    }
+    const clean = (value: unknown, max: number): string | null =>
+      typeof value === "string" && value.trim()
+        ? value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max)
+        : null;
+    channels.push({
+      name,
+      groupTitle: clean(item.groupTitle, 160) ?? "",
+      tvgId: clean(item.tvgId, 200),
+      tvgName: clean(item.tvgName, 300),
+      tvgLogo: clean(item.tvgLogo, 1000),
+      url,
+      userAgent: null,
+      referer: null,
+    });
+  }
+  return { channels, skipped };
+}
+
+async function loadFromPlugin(
+  env: Env,
+  plugin: VantagePlugin,
+  options: Record<string, string>,
+  region: RegionId,
+  fallbacks: RegionId[],
+): Promise<LoadedPlaylist> {
+  if (!plugin.listChannels) {
+    throw new ApiProblem(400, `Plugin ${plugin.meta.name} does not provide channels`);
+  }
+  const regions = buildRegionOrder(region, fallbacks);
+  const allowPrivate = env.ALLOW_PRIVATE_HOSTS === "true";
+  let fetchedEgress: LoadedPlaylist["egress"] = null;
+
+  const ctx: PluginListContext = {
+    env,
+    regions,
+    allowPrivate,
+    options,
+    fetch: async (url, init) => {
+      const result = await fetchBuffered(env, regions, url, init, allowPrivate);
+      fetchedEgress = {
+        region: result.region,
+        colo: result.colo,
+        durationMs: result.durationMs,
+        attempts: result.attempts,
+      };
+      return result;
+    },
+  };
+
+  let result: PluginListResult;
+  try {
+    result = await plugin.listChannels(ctx);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to load channels";
+    throw new ApiProblem(502, `${plugin.meta.name}: ${message}`);
+  }
+
+  const normalized = normalizePluginChannels(plugin, result?.channels ?? [], allowPrivate);
+  if (normalized.channels.length === 0) {
+    throw new ApiProblem(422, `${plugin.meta.name} returned no channels`);
+  }
+  if (normalized.channels.length > MAX_CHANNELS) {
+    throw new ApiProblem(
+      422,
+      `Playlist has too many channels (${normalized.channels.length}); the limit is ${MAX_CHANNELS}`,
+    );
+  }
+
+  const egress = result.egress
+    ? {
+        region: result.egress.region,
+        colo: result.egress.colo,
+        durationMs: result.egress.durationMs,
+        attempts: result.egress.attempts,
+      }
+    : fetchedEgress;
+
+  return {
+    channels: normalized.channels,
+    skipped: (result.skipped ?? 0) + normalized.skipped,
+    egress,
+  };
+}
+
 function loadFromText(env: Env, content: string): LoadedPlaylist {
   if (new TextEncoder().encode(content).byteLength > MAX_PLAYLIST_BYTES) {
     throw new ApiProblem(413, "Playlist content is larger than the 5 MB limit");
@@ -677,6 +806,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         channelPageLimit: CHANNEL_PAGE_LIMIT,
       },
     });
+  }
+
+  // /api/plugins — installed server-side plugins
+  if (path === "/api/plugins") {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    return safeJson({ plugins: pluginSummaries() });
   }
 
   // /api/all-feed — summary + key for the combined "all playlists" M3U
@@ -780,12 +915,21 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 async function createPlaylist(request: Request, env: Env): Promise<Response> {
   const body = await readJsonObject(request);
 
+  const pluginRaw = body.plugin === undefined || body.plugin === null ? "" : body.plugin;
+  if (pluginRaw !== "" && typeof pluginRaw !== "string") {
+    throw new ApiProblem(400, "plugin must be a string");
+  }
+  const pluginId = typeof pluginRaw === "string" ? pluginRaw.trim() : "";
+  const hasPlugin = pluginId.length > 0;
   const urlRaw = typeof body.url === "string" ? body.url.trim() : "";
   const contentRaw = typeof body.content === "string" ? body.content : "";
   const hasUrl = urlRaw.length > 0;
   const hasContent = contentRaw.trim().length > 0;
-  if (hasUrl === hasContent) {
-    throw new ApiProblem(400, "Provide either a playlist URL (url) or pasted M3U content (content), not both.");
+  if ([hasPlugin, hasUrl, hasContent].filter(Boolean).length !== 1) {
+    throw new ApiProblem(
+      400,
+      "Provide exactly one source: a plugin (plugin), a playlist URL (url), or pasted M3U content (content).",
+    );
   }
 
   const region = body.region === undefined || body.region === "" ? DEFAULT_REGION : parseRegionField(body.region);
@@ -794,19 +938,41 @@ async function createPlaylist(request: Request, env: Env): Promise<Response> {
   const userAgent = parseUserAgentField(body.userAgent);
   const referer = parseRefererField(body.referer);
 
+  let plugin: VantagePlugin | null = null;
+  let pluginOptions: Record<string, string> = {};
   let loaded: LoadedPlaylist;
   let sourceUrl: string | null = null;
   let sourceText: string | null = null;
   let name = explicitName;
 
-  if (hasUrl) {
+  if (hasPlugin) {
+    plugin = getPlugin(pluginId);
+    if (!plugin) {
+      const available = listPlugins()
+        .map((item) => item.meta.id)
+        .join(", ");
+      throw new ApiProblem(400, `Unknown plugin "${pluginId}".${available ? ` Available plugins: ${available}` : ""}`);
+    }
+    if (!plugin.listChannels) {
+      throw new ApiProblem(400, `Plugin ${plugin.meta.name} does not provide channels`);
+    }
+    try {
+      pluginOptions = validatePluginOptions(plugin, body.options, env.ALLOW_PRIVATE_HOSTS === "true");
+    } catch (error) {
+      if (error instanceof PluginConfigError) throw new ApiProblem(400, error.message);
+      throw error;
+    }
+    if (!name) name = plugin.meta.name;
+    loaded = await loadFromPlugin(env, plugin, pluginOptions, region, fallbacks);
+    sourceUrl = pluginSourceUrl(plugin.meta.id);
+  } else if (hasUrl) {
     sourceUrl = parseSourceUrlField(body.url);
     if (!name) name = suggestPlaylistName(sourceUrl);
     loaded = await loadFromUrl(env, sourceUrl, region, fallbacks, userAgent ?? null, referer ?? null);
   } else {
     sourceText = contentRaw;
     if (!name) name = suggestNameFromContent(contentRaw);
-    loaded = loadFromText(env, contentRaw);
+    loaded = await loadFromText(env, contentRaw);
   }
 
   const id = newId("p");
@@ -815,24 +981,29 @@ async function createPlaylist(request: Request, env: Env): Promise<Response> {
   await env.DB.prepare(
     `INSERT INTO playlists
       (id, name, feed_key, source_type, source_url, source_text, region, fallback_regions, user_agent, referer,
-       channel_count, created_at, updated_at, last_refreshed_at, last_error, last_egress_region, last_egress_colo)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?)`,
+       channel_count, created_at, updated_at, last_refreshed_at, last_error, last_egress_region, last_egress_colo,
+       plugin_id, plugin_options)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
   )
     .bind(
       id,
       name!,
       feedKey,
-      hasUrl ? "url" : "text",
+      // Plugin playlists satisfy the legacy ('url','text') check constraint;
+      // plugin_id is the authoritative source discriminator.
+      hasUrl || hasPlugin ? "url" : "text",
       sourceUrl,
       sourceText,
       region,
       JSON.stringify(fallbacks),
-      userAgent ?? null,
-      referer ?? null,
+      plugin ? null : userAgent ?? null,
+      plugin ? null : referer ?? null,
       now,
       now,
       loaded.egress?.region ?? null,
       loaded.egress?.colo || null,
+      plugin ? plugin.meta.id : null,
+      plugin ? JSON.stringify(pluginOptions) : null,
     )
     .run();
 
@@ -905,6 +1076,13 @@ async function updatePlaylist(request: Request, env: Env, playlistId: string): P
   const row = await getPlaylist(env.DB, playlistId);
   if (!row) return apiError(404, "Playlist not found");
   const body = await readJsonObject(request);
+
+  if (row.plugin_id && body.pluginOptions !== undefined) {
+    throw new ApiProblem(
+      400,
+      "Plugin options can't be changed after creation. Create a new playlist with the options you want.",
+    );
+  }
 
   const currentRegion = normalizePlaylistRegion(row);
   let changed = false;
@@ -989,7 +1167,11 @@ async function refreshPlaylist(env: Env, playlistId: string): Promise<Response> 
 
   let loaded: LoadedPlaylist;
   try {
-    if (row.source_type === "url") {
+    if (row.plugin_id) {
+      const plugin = getPlugin(row.plugin_id);
+      if (!plugin) throw new ApiProblem(422, `Plugin "${row.plugin_id}" is not installed`);
+      loaded = await loadFromPlugin(env, plugin, parseStoredPluginOptions(row.plugin_options), region, fallbacks);
+    } else if (row.source_type === "url") {
       if (!row.source_url) throw new ApiProblem(422, "Playlist has no source URL to refresh");
       loaded = await loadFromUrl(env, row.source_url, region, fallbacks, row.user_agent, row.referer);
     } else {
