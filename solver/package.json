@@ -1,0 +1,17 @@
+{
+  "name": "vantage-daddylive-solver",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FlareSolverr-style headless browser solver for Vantage's DaddyLive plugin (Turnstile / dembed playlist tokens).",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright": "1.66.1"
+  }
+}

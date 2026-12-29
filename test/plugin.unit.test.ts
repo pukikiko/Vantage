@@ -90,6 +90,75 @@ async function deflate(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+async function gzip(bytes: Uint8Array): Promise<Uint8Array> {
+  const stream = new Blob([bytes as unknown as ArrayBuffer]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function u16le(value: number): Uint8Array {
+  return new Uint8Array([value & 0xff, (value >> 8) & 0xff]);
+}
+
+async function gifWithTs(ts: Uint8Array): Promise<Uint8Array> {
+  const marker = new TextEncoder().encode("TIKTIKGF");
+  const compressed = await gzip(ts);
+  const payload = concat([marker, u32be(compressed.length), compressed]);
+  const escaped: number[] = [];
+  for (const byte of payload) {
+    if (byte === 0xff) escaped.push(0xff, 0x01);
+    else if (byte === 0x31) escaped.push(0xff, 0x02);
+    else escaped.push(byte);
+  }
+  const width = 64;
+  const height = Math.ceil(escaped.length / width);
+  const pixels = new Uint8Array(width * height);
+  pixels.set(escaped);
+  // Emit a clear code before every literal (valid but simple GIF LZW).
+  const codes: number[] = [];
+  for (const pixel of pixels) codes.push(256, pixel);
+  codes.push(257);
+  const lzwBytes: number[] = [];
+  let bitBuf = 0;
+  let bitCnt = 0;
+  for (const code of codes) {
+    bitBuf |= code << bitCnt;
+    bitCnt += 9;
+    while (bitCnt >= 8) {
+      lzwBytes.push(bitBuf & 0xff);
+      bitBuf >>= 8;
+      bitCnt -= 8;
+    }
+  }
+  if (bitCnt > 0) lzwBytes.push(bitBuf & 0xff);
+  const lzw: number[] = [8];
+  for (let i = 0; i < lzwBytes.length; i += 255) {
+    const chunk = lzwBytes.slice(i, i + 255);
+    lzw.push(chunk.length, ...chunk);
+  }
+  lzw.push(0);
+  const header = concat([
+    new TextEncoder().encode("GIF89a"),
+    u16le(width),
+    u16le(height),
+    new Uint8Array([0x87, 0, 0]),
+  ]);
+  const table = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    table[i * 3] = i;
+    table[i * 3 + 1] = i;
+    table[i * 3 + 2] = i;
+  }
+  const image = concat([
+    new Uint8Array([0x2c]),
+    u16le(0),
+    u16le(0),
+    u16le(width),
+    u16le(height),
+    new Uint8Array([0]),
+  ]);
+  return concat([header, table, image, new Uint8Array(lzw), new Uint8Array([0x3b])]);
+}
+
 async function pngKwp1(ts: Uint8Array): Promise<Uint8Array> {
   const payload = concat([new TextEncoder().encode("KWP1"), u32be(ts.length), ts]);
   const ihdr = new Uint8Array(13);
@@ -315,6 +384,10 @@ describe("DaddyLive decrypt layer", () => {
       playableUrl: `https://cdn.example/live/cdnlive.m3u8?token=${cdnToken}`,
       meta: { family: "cdnlivetv", expiresAt: "1893456000" },
     });
+    // Newer cdnlivetv pages use a try/catch-wrapped atob helper and concatenate
+    // several small base64 vars (no _p2pMode suffix on the assignment line).
+    const cdnNewHtml = `<script>function tBV(s){s=s.replace(/-/g,'+');while(s.length%4)s+='=';try{return decodeURIComponent(escape(atob(s)))}catch(e){return atob(s)}};var P1='${cdnPart1}';var P2='${cdnPart2}';var FULL=tBV(P1)+tBV(P2);var _p2pMode="off";</script>`;
+    expect(extractCdnLiveTvM3u8(cdnNewHtml)).toBe(`https://cdn.example/live/cdnlive.m3u8?token=${cdnToken}`);
 
     const clapprUrl = `${origin}/live/clappr.m3u8?st=abc&e=1893456000`;
     const clapprHtml = `<script>const CONFIG={"urls":["${clapprUrl}"],"channel":"C1","expires":1893456000};</script>`;
@@ -379,6 +452,28 @@ describe("DaddyLive decrypt layer", () => {
       meta: { family: "matchora", channel: "ch9", nextPp: "pass2" },
     });
 
+    // matchora.st returns a usable URL even while ready=false (warming/capacity).
+    const warmingNet = mockNet({
+      json: {
+        "https://matchora.st/api/play/ch9?pp=pass1": {
+          ready: false,
+          reason: "warming",
+          url: "https://cdn.example/warming.m3u8",
+          expires_in: 600,
+          pp: "pass3",
+        },
+      },
+    });
+    const warming = await extractMatchoraPlayable(
+      matchoraEmbed,
+      "https://matchora.st/embed/channel/ch9",
+      warmingNet,
+    );
+    expect(warming).toMatchObject({
+      playableUrl: "https://cdn.example/warming.m3u8",
+      meta: { family: "matchora", channel: "ch9", nextPp: "pass3" },
+    });
+
     const ticketUrl = "https://ehgembxe.cfd/ticket/abc";
     const streamUrl = "https://cdn.example/secure/1893456000/live.m3u8";
     const tk = "abc";
@@ -434,6 +529,11 @@ describe("DaddyLive segment unwrapping", () => {
     const kwp1 = await unwrapWebpMpegTs(await pngKwp1(tsPackets("KWP11")));
     expect(kwp1).not.toBeNull();
     expect(labelOf(kwp1!)).toBe("KWP11");
+
+    const gif = await unwrapWebpMpegTs(await gifWithTs(tsPackets("GIFT1")));
+    expect(gif).not.toBeNull();
+    expect(gif![0]).toBe(0x47);
+    expect(labelOf(gif!)).toBe("GIFT1");
 
     // A plain PNG that is not a polyglot stays a PNG (null).
     const plainPng = concat([PNG_SIG, pngChunk("IHDR", new Uint8Array(13)), pngChunk("IEND", new Uint8Array(0))]);

@@ -758,6 +758,32 @@ textarea:focus-visible {
   min-width: 0;
 }
 
+.channels-bulk {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: #12161b;
+}
+
+.channels-bulk .hint {
+  min-width: 0;
+}
+
+.channels-bulk .bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.channels-bulk .btn {
+  gap: 5px;
+}
+
 .search-input {
   width: 190px;
 }
@@ -1729,6 +1755,19 @@ textarea:focus-visible {
 
   .channels-tools {
     width: 100%;
+  }
+
+  .channels-bulk {
+    padding: 8px 12px;
+  }
+
+  .channels-bulk .bulk-actions {
+    width: 100%;
+  }
+
+  .channels-bulk .btn {
+    flex: 1;
+    justify-content: center;
   }
 
   .search-input {

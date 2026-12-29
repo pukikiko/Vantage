@@ -3,8 +3,11 @@ import { DEFAULT_SERVER, isPlayerServer, type PlayerServer } from "./servers";
 export const DADDYLIVE_PLUGIN_ID = "daddylive";
 export const DEFAULT_BASE_URL = "https://thedaddy.li";
 
+// Current desktop Chrome UA: several embeds (notably the chaosdie/cast
+// player) reject old/macOS user agents with HTTP 403, and stream tokens are
+// bound to the UA that fetched the embed.
 export const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
 export function htmlHeaders(referer: string): Record<string, string> {
   return {

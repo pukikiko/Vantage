@@ -4,6 +4,7 @@ import {
   TEST_PASSWORD,
   TEST_SESSION_SECRET,
   TEST_SIGNING_SECRET,
+  TEST_SOLVER_TOKEN,
   UPSTREAM_ORIGIN,
 } from "./test/constants.ts";
 
@@ -18,6 +19,8 @@ export default defineConfig({
           SIGNING_SECRET: TEST_SIGNING_SECRET,
           ALLOW_PRIVATE_HOSTS: "true",
           PROBE_URL: `${UPSTREAM_ORIGIN}/trace`,
+          DADDYLIVE_SOLVER_URL: `${UPSTREAM_ORIGIN}/__solver`,
+          DADDYLIVE_SOLVER_TOKEN: TEST_SOLVER_TOKEN,
         },
       },
     }),

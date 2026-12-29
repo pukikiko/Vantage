@@ -18,6 +18,18 @@ export interface Env {
   ALLOW_PRIVATE_HOSTS?: string;
   /** Override for the trace endpoint used by the Egress Lab. */
   PROBE_URL?: string;
+  /**
+   * Optional FlareSolverr-style browser solver base URL used by the DaddyLive
+   * plugin to solve Cloudflare Turnstile challenges (e.g. http://solver:8191).
+   * Without it the plugin keeps its non-solver fallback behavior.
+   */
+  DADDYLIVE_SOLVER_URL?: string;
+  /** Optional bearer token sent to the DaddyLive solver service. */
+  DADDYLIVE_SOLVER_TOKEN?: string;
+  /** Alias for DADDYLIVE_SOLVER_URL. */
+  FLARESOLVERR_URL?: string;
+  /** Alias for DADDYLIVE_SOLVER_TOKEN. */
+  FLARESOLVERR_TOKEN?: string;
 }
 
 export const DEFAULT_USER_AGENT = "VLC/3.0.20 LibVLC/3.0.20";

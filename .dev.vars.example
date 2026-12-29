@@ -15,3 +15,8 @@ ADMIN_PASSWORD=vantage-dev-password
 # Local development only: allow fetching playlists/streams from localhost/LAN.
 # Leave unset or "false" in production to block private-network targets.
 ALLOW_PRIVATE_HOSTS=true
+
+# Optional. FlareSolverr-style browser solver for DaddyLive Turnstile players
+# (see solver/README.md). Leave unset to disable solver integration.
+# DADDYLIVE_SOLVER_URL=http://127.0.0.1:8191
+# DADDYLIVE_SOLVER_TOKEN=change-me-to-the-same-value-as-SOLVER_TOKEN

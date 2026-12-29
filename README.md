@@ -7,7 +7,7 @@ Everything is private by default:
 - **Dashboard + API** require an admin session (`ADMIN_PASSWORD`, signed HttpOnly cookie).
 - **Player feed URLs** use a 256-bit per-playlist feed key embedded in the URL. They work without the admin cookie and can be rotated independently.
 - **One combined M3U** (`/all/<allFeedKey>.m3u`) contains every enabled channel from every ingested playlist and has its own rotatable key.
-- **Per-channel enable/disable** controls which channels appear in client playlists and whether their relays respond. Channels start enabled, and state survives playlist refreshes.
+- **Per-channel enable/disable** controls which channels appear in client playlists and whether their relays respond. Channels start enabled, and state survives playlist refreshes. The dashboard also offers **bulk enable/disable** for every channel matching the current search or category filter.
 - **Plugins** extend Vantage with new channel sources and stream resolvers. A built-in [DaddyLive plugin](#daddylive-plugin) resolves dlive/DLHD channels to playable HLS without leaving Vantage.
 - **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
 - **Public pages** (sign-in) contain no description of what the application does.
@@ -96,7 +96,9 @@ Channels are **enabled by default**. Each channel row has a toggle:
 - Its `/s/...` stream URL and signed `/r/...` manifest children return `404 Not found` while disabled, so existing players lose access too.
 - Disabled channels remain visible (dimmed) in the dashboard so they can be re-enabled.
 - Refreshing a playlist preserves `enabled`, region overrides and channel IDs for channels that still exist; newly discovered channels start enabled.
+- **Bulk actions**: the channel panel shows **Enable all / Disable all** buttons that apply to every channel currently matching the search and group filters (or the whole playlist when no filter is active). Disabling asks for confirmation; both actions update all matching channels server-side, not just the loaded page, so they work with large filtered playlists too.
 - API: `PATCH /api/channels/:id` with `{"enabled": false}` or `{"enabled": true}` (optionally combined with `"region": "kr"` / `"region": null`).
+- Bulk API: `POST /api/playlists/:id/channels/bulk` with `{"enabled": false, "search": "...", "group": "..."}`. `search` and `group` are optional; when both are given they intersect, matching the channel list filters. Returns `{"updated": N, "enabled": ..., "filter": {...}, "playlist": {...}}`.
 
 ### Player authentication
 
@@ -141,7 +143,13 @@ The built-in `daddylive` plugin ports [Lunatic16/daddylive-stream-resolver](http
 - **Channels**: `GET <base>/24-7-channels.php` is parsed into channels (id, name) and grouped/sorted with the upstream project's classifier (Sports/News/Entertainment/Movies/Kids/Documentary/Music/Live Cams/18+ groups, English-speaking regions first).
 - **Resolve**: player-server page → embed iframe chain (including wikisport/blogger hops) → pure-TypeScript extractors for all known embed families (dembed, tiestep `_econfig`, epiembeds, hub AES-CBC config, livelive24/WebM, wideiptv, cdnlivetv, igniteandship, daddy3, Clappr JSON config, matchora, ehgembxe). Base64 and AES-CBC use Web APIs, and zlib/gzip decompression uses `DecompressionStream` instead of Node APIs. Intermediate pages only stop the iframe chain on specific playable markers, so generic obfuscated scripts don't cut a chain short.
 - **Fallback**: each channel stores a preferred player (`PLAYER 1`–`PLAYER 7`, default `stream`). If resolving or fetching the playlist fails, the plugin cascades through the remaining players (distinct embed families first, dembed duplicates last) and promotes the working session under the preferred key. If a resolved playlist fetch gets `401`/`403`, the dembed token is invalidated, the session is refreshed once (from the cached embed, then the player page) and the request is retried.
-- **Upstream Turnstile**: PLAYER 1, 3 and 7 use the dembed edge, which protects its playlist token endpoint with a Cloudflare Turnstile challenge intended for browsers. The plugin never tries to solve or bypass that challenge; it reports `dembed token required (Turnstile verification required)` for those players and relies on the other players (matchora/Clappr/cdnlivetv/wideiptv/…). When every player fails, the `502` response groups each player's failure reason (for example `PLAYER 1 (stream), PLAYER 3 (watch), PLAYER 7 (hub): dembed token required …; PLAYER 2 (cast): cast embed blocked by CDN (HTTP 403); …`) so it is clear whether the preferred player is blocked or the alternatives are unavailable too. Upstream availability changes frequently; some channels have no working player at a given time.
+- **Upstream Turnstile + optional solver**: PLAYER 1, 3 and 7 use the dembed edge, which protects its playlist token endpoint with a Cloudflare Turnstile challenge intended for browsers. The Worker cannot run a browser, so without a solver it reports `dembed token required (Turnstile verification required)` for those players and relies on the other players (matchora/Clappr/cdnlivetv/wideiptv/…). When a **FlareSolverr-style solver** is configured (`DADDYLIVE_SOLVER_URL` + optional `DADDYLIVE_SOLVER_TOKEN`, see [DaddyLive solver](#daddylive-solver)), the plugin:
+  - asks the solver to open the dembed embed page, let its own Turnstile/player scripts mint `/api/playlist-token`, and capture the token (`token`, `ttl`, optional segment key `k`);
+  - caches the solved token like a direct token (background renewal at half TTL) and sends the solver's cookies/User-Agent clearance on subsequent fetches;
+  - relays dembed manifests and media through the solver's browser session when the edge rejects direct Worker fetches (the edge fingerprints TLS and ties tokens to the caller's address), remembering that decision per edge for 10 minutes;
+  - decrypts premium playlists whose segment URIs are AES-CTR encrypted with the token's `k` field and media sequence;
+  - falls back to the solver's generic `request.get` when other player/embed pages hit a Cloudflare challenge.
+  When every player fails, the `502` response groups each player's failure reason (for example `PLAYER 1 (stream), PLAYER 3 (watch), PLAYER 7 (hub): dembed token solver failed (…)` or `dembed token required (Turnstile verification required)` when no solver is configured; `PLAYER 2 (cast): cast embed blocked by CDN (HTTP 403); …`) so it is clear whether the preferred player is blocked or the alternatives are unavailable too. Upstream availability changes frequently; some channels have no working player at a given time.
 - **Sessions**: resolved sessions (playable URL, referer, family metadata, expiry, actual player) are cached in memory and in D1 `settings` under `plugin:daddylive:session:<channel>:<player>`, so Worker isolates share them. Wideiptv sessions refresh their token before re-resolving.
 - **Relay**: HLS manifests are fetched through the channel's egress region and rewritten into Vantage signed `/r/` URLs; `#EXT-X-PROGRAM-DATE-TIME` lines are removed. Dembed edges get a freshly minted playlist `t=` token per fetch, stub media playlists are refetched once, and WebP/PNG polyglot segments (`EXIF`, `IEND`, `iTXt` payloads, `KWP1`/`kwLn` pixel-packed, `TIKTIKPX` pixel payloads, raw markers) are unwrapped to MPEG-TS. Hub/livelive24 WebM sessions stream through directly.
 - **Options**:
@@ -151,10 +159,39 @@ The built-in `daddylive` plugin ports [Lunatic16/daddylive-stream-resolver](http
 
 DaddyLive upstream pages, embed encryption and CDN rules are third-party and can change without notice. If player pages move, set the playlist's **Upstream base URL** option when creating the plugin playlist. Use this plugin only in accordance with the laws and terms of service that apply to you.
 
+#### DaddyLive solver
+
+The optional solver is a standalone FlareSolverr-style headless-browser service bundled in [`solver/`](solver/README.md). It uses Playwright Chromium to solve Turnstile on the dembed embed page and relay manifests/segments from the same browser session (same address, TLS fingerprint and cookies).
+
+Run it with Docker:
+
+```bash
+cd solver
+# edit SOLVER_TOKEN in docker-compose.yml (use a long random value)
+docker compose up -d --build
+```
+
+Then point the Worker at it:
+
+```bash
+npx wrangler secret put DADDYLIVE_SOLVER_TOKEN   # same value as SOLVER_TOKEN
+# Variable: DADDYLIVE_SOLVER_URL=https://solver.example.com (or a private/tunnel URL)
+```
+
+For local development put both in `.dev.vars`:
+
+```dotenv
+DADDYLIVE_SOLVER_URL=http://127.0.0.1:8191
+DADDYLIVE_SOLVER_TOKEN=local-solver-token
+```
+
+`FLARESOLVERR_URL` / `FLARESOLVERR_TOKEN` are accepted as aliases. The solver URL must pass the same URL-safety checks as other upstreams (private hosts require `ALLOW_PRIVATE_HOSTS=true`, so use HTTPS for a remote solver in production). Without `DADDYLIVE_SOLVER_URL`, behaviour is unchanged. See [`solver/README.md`](solver/README.md) for the HTTP API, environment variables, headed-mode fallback and security notes. Keep the solver private (token, VPN/tunnel/firewall) — it drives a real browser.
+
 ## Requirements
 
 - Cloudflare account with Workers and D1 (the free plan works; Durable Objects on SQLite are available on the free plan).
 - Node.js 20+ and Wrangler 4.45+ (for automatic D1 provisioning) for local development/deployment.
+- Optional, for the DaddyLive Turnstile solver: Docker (or Node.js 20+ with Playwright Chromium) on a host that can run a headless browser.
 
 ## Local development
 
@@ -174,7 +211,7 @@ Local Wrangler has no real Cloudflare colos, so region hints and `jp`/`kr` pools
 npm run check   # tsc --noEmit + vitest (unit + integration in workerd)
 ```
 
-Integration tests run the Worker in workerd with real D1 + Durable Objects, and a loopback fake IPTV origin (`test/global-setup.ts`) serving HLS playlists, keys, segments with ranges, redirects, header-gated channels, flaky regions, a deterministic trace endpoint that simulates `apac-ne` pool placement (NRT/JP misses before ICN/KR), and a fake DaddyLive upstream (channel list, player/embed pages, dembed token minting, `_econfig`/hub fixtures, WebP/PNG-wrapped segments, 401/403 retry, player-server fallback). Plugin unit tests cover the decrypt extractors, base64/AES helpers and every segment unwrapper.
+Integration tests run the Worker in workerd with real D1 + Durable Objects, and a loopback fake IPTV origin (`test/global-setup.ts`) serving HLS playlists, keys, segments with ranges, redirects, header-gated channels, flaky regions, a deterministic trace endpoint that simulates `apac-ne` pool placement (NRT/JP misses before ICN/KR), and a fake DaddyLive upstream (channel list, player/embed pages, dembed token minting, `_econfig`/hub fixtures, WebP/PNG-wrapped segments, 401/403 retry, player-server fallback) plus a fake solver endpoint (Turnstile-gated dembed tokens, AES-CTR encrypted playlists, solver-relayed fetches, challenged pages and bearer auth). Plugin unit tests cover the decrypt extractors, base64/AES helpers, every segment unwrapper, solver helpers (challenge detection, cookie/clearance handling) and premium playlist decryption.
 
 ## Deploy
 
@@ -192,6 +229,10 @@ npm run deploy
 npx wrangler secret put ADMIN_PASSWORD
 openssl rand -base64 32 | npx wrangler secret put SESSION_SECRET
 openssl rand -base64 32 | npx wrangler secret put SIGNING_SECRET
+
+# 3. Optional DaddyLive solver (see solver/README.md).
+npx wrangler secret put DADDYLIVE_SOLVER_TOKEN
+# Also set the variable DADDYLIVE_SOLVER_URL to the solver's HTTPS URL.
 ```
 
 The Worker fails closed if `ADMIN_PASSWORD` is missing: the sign-in page shows that access is not configured, and no API or asset is reachable.
@@ -250,6 +291,7 @@ All admin endpoints require the session cookie from `POST /api/auth/login` (`{"p
 | `POST` | `/api/playlists/:id/refresh` | Re-fetch and re-parse |
 | `POST` | `/api/playlists/:id/rotate-feed` | Issue a new feed key |
 | `GET` | `/api/playlists/:id/channels?search=&group=&limit=&offset=` | Paged channel list |
+| `POST` | `/api/playlists/:id/channels/bulk` | Enable/disable all channels matching optional `search` / `group` filters (`{"enabled": false, "search": "...", "group": "..."}`) |
 | `GET` | `/api/playlists/:id/channels/:channelId/probe?region=` | Stream kind/region metadata for the player |
 | `PATCH` | `/api/channels/:id` | Set/clear per-channel `region` override and/or `enabled` boolean |
 
@@ -284,7 +326,8 @@ src/
     types.ts   Plugin contracts (channel source + stream handler contexts)
     kit.ts     Shared plugin fetch/response helpers
     index.ts   Plugin registry, plugin:// URL parser, option validation
-    daddylive/ Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, HLS relay, unwrap)
+    daddylive/ Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, solver client, premium decrypt, HLS relay, unwrap)
+solver/        Optional FlareSolverr-style Playwright solver service for DaddyLive (Docker + Node)
 public/        Minimal dashboard (vanilla HTML/CSS/JS), fonts, vendored players
 migrations/    Optional explicit D1 migrations (runtime lazy schema matches them)
 test/          Unit + workerd integration tests and fake upstream
@@ -300,5 +343,6 @@ Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) (Apach
 - No server-side transcoding; unsupported codecs/containers must be played by a compatible client.
 - Plugins are compiled into the Worker; there is no remote plugin marketplace or dynamic code loading.
 - The DaddyLive plugin depends on third-party upstream pages and CDNs; when they change, its extractors or fallback order may need updating. Its first channel tune can take several seconds while failing players cascade; later requests reuse the cached session.
+- DaddyLive's Turnstile-gated dembed players (PLAYER 1/3/7) only work with a configured solver service; the solver runs a real browser and may need a non-datacenter address or headed Chromium (`SOLVER_HEADLESS=0` under Xvfb) if Cloudflare rejects the automated browser. Other player servers continue to work without a solver.
 - No DVR/EPG/catch-up features.
 - Live stream playback in browsers depends on hls.js/mpegts.js and codec support; use VLC or another player for anything the browser can't decode.

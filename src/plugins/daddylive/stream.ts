@@ -7,6 +7,7 @@ import type { RegionId } from "../../regions";
 import { pluginProxyHeaders, pluginTextResponse } from "../kit";
 import type { PluginStreamContext } from "../types";
 import { USER_AGENT } from "./config";
+import { decryptPremiumPlaylist } from "./premium";
 import type { DaddyliveRuntime } from "./runtime";
 import { createRuntime } from "./runtime";
 import {
@@ -23,10 +24,11 @@ import {
   peekFreshSession,
   type LiveSession,
 } from "./session";
+import { isSolverFetchRequired, markSolverFetchRequired, solverEndpoint, solverFetch } from "./solver";
 import {
   bustPlaylistUrl,
   dembedOf,
-  dembedPlaylistToken,
+  dembedPlaylistAccess,
   invalidateDembedToken,
   sameOrigin,
   swapToken,
@@ -252,19 +254,45 @@ function originOf(url: string): string | null {
   }
 }
 
-async function preparePlaylistTarget(runtime: DaddyliveRuntime, session: LiveSession, target: string): Promise<string> {
+interface PreparedPlaylist {
+  url: string;
+  segmentKey: string | null;
+}
+
+async function preparePlaylistTarget(
+  runtime: DaddyliveRuntime,
+  session: LiveSession,
+  target: string,
+): Promise<PreparedPlaylist> {
   const dembed = dembedOf(session);
   if (dembed && sameOrigin(target, dembed.edge)) {
-    const token = await dembedPlaylistToken(runtime, dembed.edge, dembed.slug, session.referer);
-    if (!token) throw new Error("dembed token required (Turnstile verification required)");
-    return withDembedParams(target, token);
+    const result = await dembedPlaylistAccess(
+      runtime,
+      dembed.edge,
+      dembed.slug,
+      session.referer,
+      session.meta.playerUrl || session.embedUrl || session.referer,
+    );
+    if (!result.access) {
+      throw new Error(result.error ?? "dembed token required (Turnstile verification required)");
+    }
+    return { url: withDembedParams(target, result.access.token), segmentKey: result.access.segmentKey };
   }
-  return bustPlaylistUrl(target);
+  return { url: bustPlaylistUrl(target), segmentKey: null };
+}
+
+function isManifestText(text: string): boolean {
+  return text.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
 }
 
 function isManifestBytes(bytes: Uint8Array): boolean {
   const head = new TextDecoder("utf-8").decode(bytes.subarray(0, 64)).replace(/^\uFEFF/, "").trimStart();
   return head.startsWith("#EXTM3U");
+}
+
+function looksLikeHtmlBytes(bytes: Uint8Array): boolean {
+  const head = new TextDecoder("utf-8").decode(bytes.subarray(0, 512)).replace(/^\uFEFF/, "").trimStart().toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith("<head") || head.startsWith("<?xml");
 }
 
 function mediaLineCount(playlist: string): number {
@@ -306,6 +334,107 @@ async function readBytesWithLimit(response: Response, limit: number): Promise<Ui
   return merged;
 }
 
+async function fetchResourceViaSolver(
+  runtime: DaddyliveRuntime,
+  session: LiveSession,
+  target: string,
+  playlistMode: boolean,
+): Promise<ResourceResult | null> {
+  const ctx = runtime.ctx;
+  if (!solverEndpoint(ctx.env, ctx.allowPrivate)) return null;
+  const dembed = dembedOf(session);
+  const pageUrl = session.meta.playerUrl || session.embedUrl || session.referer || (dembed ? dembed.edge : "");
+  if (!pageUrl) return null;
+
+  let fetchUrl = target;
+  let segmentKey: string | null = null;
+  if (playlistMode) {
+    try {
+      const prepared = await preparePlaylistTarget(runtime, session, target);
+      fetchUrl = prepared.url;
+      segmentKey = prepared.segmentKey;
+    } catch (error) {
+      return { kind: "error", message: errorMessage(error) };
+    }
+  }
+  const allowed = checkHttpUrl(fetchUrl, ctx.allowPrivate);
+  if (!allowed.ok || !allowed.url) {
+    return { kind: "error", message: `Stream URL is not allowed: ${allowed.error ?? "invalid URL"}` };
+  }
+  fetchUrl = allowed.url.toString();
+
+  const startedAt = Date.now();
+  try {
+    const solved = await solverFetch(ctx, {
+      pageUrl,
+      url: fetchUrl,
+      referer: session.referer || pageUrl,
+      headers: upstreamHeaders(session, fetchUrl),
+      binary: !playlistMode,
+      // Stream hosts are fetched cross-origin from the embed page by the
+      // player itself (dembed edges require the embed Origin).
+      anchor: "referer",
+      timeoutMs: FETCH_TIMEOUT_MS,
+    });
+    const durationMs = Date.now() - startedAt;
+    if (solved.status < 200 || solved.status >= 300) {
+      if (solved.status === 401 || solved.status === 403) {
+        return { kind: "auth", message: `Upstream rejected the stream (HTTP ${solved.status})` };
+      }
+      return { kind: "error", message: `Upstream request failed via solver (HTTP ${solved.status})` };
+    }
+    if (playlistMode) {
+      let text = solved.text;
+      if (!isManifestText(text)) return { kind: "error", message: "Solver fetch returned a non-HLS response" };
+      if (segmentKey) {
+        try {
+          text = await decryptPremiumPlaylist(text, segmentKey);
+        } catch {
+          /* keep the original playlist */
+        }
+      }
+      markSolverFetchRequired(fetchUrl);
+      return {
+        kind: "manifest",
+        text,
+        finalUrl: solved.url || fetchUrl,
+        region: ctx.region,
+        colo: "",
+        durationMs,
+      };
+    }
+    markSolverFetchRequired(fetchUrl);
+    const unwrapped = await unwrapWebpMpegTs(solved.bytes);
+    if (unwrapped) {
+      return {
+        kind: "media",
+        bytes: unwrapped,
+        contentType: "video/mp2t",
+        region: ctx.region,
+        colo: "",
+        durationMs,
+        streamKind: "mpegts",
+      };
+    }
+    if (solved.bytes[0] === 0x89) {
+      return { kind: "error", message: "PNG unwrap failed" };
+    }
+    const contentType = solved.headers["content-type"] ?? null;
+    const streamKind = mediaKindFor(solved.url || fetchUrl, contentType);
+    return {
+      kind: "media",
+      bytes: solved.bytes,
+      contentType: contentType || (streamKind === "mpegts" ? "video/mp2t" : "application/octet-stream"),
+      region: ctx.region,
+      colo: "",
+      durationMs,
+      streamKind,
+    };
+  } catch (error) {
+    return { kind: "error", message: `Solver fallback failed: ${errorMessage(error)}` };
+  }
+}
+
 async function fetchResource(
   runtime: DaddyliveRuntime,
   session: LiveSession,
@@ -314,11 +443,25 @@ async function fetchResource(
 ): Promise<ResourceResult> {
   const ctx = runtime.ctx;
   const playlistMode = primary || /\.m3u8(\?|$)/i.test(target);
+  const dembed = dembedOf(session);
+  const solverAvailable =
+    solverEndpoint(ctx.env, ctx.allowPrivate) !== null &&
+    !!(session.meta.playerUrl || session.embedUrl || session.referer || dembed);
+
+  // Once an upstream origin rejects direct fetches, skip the futile direct
+  // attempt and relay manifests/media through the solver's browser session.
+  if (solverAvailable && isSolverFetchRequired(target)) {
+    const viaSolver = await fetchResourceViaSolver(runtime, session, target, playlistMode);
+    if (viaSolver && viaSolver.kind !== "error") return viaSolver;
+  }
 
   let fetchUrl = target;
+  let segmentKey: string | null = null;
   if (playlistMode) {
     try {
-      fetchUrl = await preparePlaylistTarget(runtime, session, target);
+      const prepared = await preparePlaylistTarget(runtime, session, target);
+      fetchUrl = prepared.url;
+      segmentKey = prepared.segmentKey;
     } catch (error) {
       return { kind: "error", message: errorMessage(error) };
     }
@@ -371,6 +514,13 @@ async function fetchResource(
 
     if (isManifestBytes(bytes)) {
       let text = new TextDecoder("utf-8").decode(bytes);
+      if (segmentKey) {
+        try {
+          text = await decryptPremiumPlaylist(text, segmentKey);
+        } catch {
+          /* keep the original playlist */
+        }
+      }
       // Some edges occasionally answer with a stub media playlist first;
       // refetch once and keep whichever playlist lists more media entries.
       // Master playlists are exempt: a single variant line is normal there.
@@ -409,6 +559,11 @@ async function fetchResource(
       return { kind: "manifest", text, finalUrl, region: regionName, colo, durationMs };
     }
 
+    if (playlistMode && solverAvailable && looksLikeHtmlBytes(bytes)) {
+      attempts.push(attemptFromResult(result, false, "HTML response instead of HLS"));
+      continue;
+    }
+
     const ts = await unwrapWebpMpegTs(bytes);
     if (ts) {
       return {
@@ -435,6 +590,18 @@ async function fetchResource(
       durationMs,
       streamKind,
     };
+  }
+
+  if (solverAvailable) {
+    const viaSolver = await fetchResourceViaSolver(runtime, session, target, playlistMode);
+    if (viaSolver) {
+      if (viaSolver.kind !== "error") return viaSolver;
+      if (sawAuth) return { kind: "auth", message: `Upstream rejected the stream (${sawAuth})` };
+      const base = attempts.length
+        ? `Upstream request failed — ${formatAttempts(attempts)}`
+        : "Upstream request failed";
+      return { kind: "error", message: `${base}; ${viaSolver.message}`.slice(0, 900) };
+    }
   }
 
   if (sawAuth) return { kind: "auth", message: `Upstream rejected the stream (${sawAuth})` };

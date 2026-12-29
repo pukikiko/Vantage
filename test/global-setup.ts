@@ -3,11 +3,39 @@
 // workerd test runtime (including regional relay behavior and range requests).
 import { createCipheriv } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { UPSTREAM_ORIGIN, UPSTREAM_PORT } from "./constants";
+import { TEST_SOLVER_TOKEN, UPSTREAM_ORIGIN, UPSTREAM_PORT } from "./constants";
 
 let requestLog: Array<{ method: string; url: string; path: string; headers: Record<string, string | string[] | undefined> }> = [];
 const counters = new Map<string, number>();
 let dembedTokens = new Set<string>();
+let solverCalls: Array<{
+  cmd: string;
+  body: Record<string, unknown>;
+  headers: Record<string, string | string[] | undefined>;
+}> = [];
+let solverTokens = new Set<string>();
+const PREMIUM_KEY = Buffer.alloc(16, 9);
+const SOLVER_UA =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SolverTest";
+
+function encryptPremiumUri(url: string, seq: number): string {
+  const iv = Buffer.alloc(16);
+  iv.writeUInt32BE(seq, 12);
+  const cipher = createCipheriv("aes-128-ctr", PREMIUM_KEY, iv);
+  return Buffer.concat([cipher.update(url, "utf8"), cipher.final()]).toString("base64url");
+}
+
+async function readRequestBody(req: IncomingMessage, limit = 1_000_000): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > limit) throw new Error("request body too large");
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 function encodeEconfig(json: string): string {
   const inner = Buffer.from(json, "utf8").toString("base64");
@@ -214,6 +242,8 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
     requestLog = [];
     counters.clear();
     dembedTokens = new Set();
+    solverCalls = [];
+    solverTokens = new Set();
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -221,6 +251,127 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
     const filter = url.searchParams.get("path");
     const items = filter ? requestLog.filter((entry) => entry.path === filter) : requestLog;
     sendJson(res, 200, items);
+    return;
+  }
+  if (path === "/__solver_calls") {
+    sendJson(res, 200, solverCalls);
+    return;
+  }
+  if (path === "/__solver/v1") {
+    if (method !== "POST") {
+      sendJson(res, 405, { status: "error", message: "Method not allowed" });
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${TEST_SOLVER_TOKEN}`) {
+      sendJson(res, 401, { status: "error", message: "Unauthorized" });
+      return;
+    }
+    let body: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(await readRequestBody(req)) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("bad body");
+      body = parsed as Record<string, unknown>;
+    } catch {
+      sendJson(res, 400, { status: "error", message: "Invalid JSON body" });
+      return;
+    }
+    const cmd = typeof body.cmd === "string" ? body.cmd : "";
+    solverCalls.push({ cmd, body, headers: { ...req.headers } });
+    if (cmd === "daddylive.playlistToken") {
+      const targetUrl = String(body.targetUrl || "");
+      const pageUrl = String(body.pageUrl || "");
+      if (!targetUrl.includes("/api/playlist-token") || !/\/(stream|embed)\//.test(pageUrl)) {
+        sendJson(res, 200, { status: "error", message: "Missing pageUrl/targetUrl" });
+        return;
+      }
+      const token = `solver-tok-${bump("solver-token")}`;
+      solverTokens.add(token);
+      sendJson(res, 200, {
+        status: "ok",
+        message: "Solved",
+        solution: {
+          token,
+          ttl: 120,
+          k: PREMIUM_KEY.toString("base64url"),
+          url: targetUrl,
+          cookies: [
+            { name: "cf_clearance", value: "solved-clearance", domain: "127.0.0.1", path: "/" },
+            { name: "__cf_bm", value: "solved-bm", domain: "127.0.0.1", path: "/" },
+          ],
+          userAgent: SOLVER_UA,
+        },
+      });
+      return;
+    }
+    if (cmd === "daddylive.fetch") {
+      const target = String(body.url || "");
+      if (target.includes("/cdn/retry/")) {
+        sendJson(res, 200, { status: "error", message: "simulated solver failure" });
+        return;
+      }
+      const headers: Record<string, string> = {};
+      if (typeof body.referer === "string" && body.referer) headers.referer = body.referer;
+      if (body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)) {
+        for (const [key, value] of Object.entries(body.headers as Record<string, unknown>)) {
+          const lower = key.toLowerCase();
+          if (typeof value !== "string") continue;
+          if (["cookie", "user-agent", "referer", "origin", "host", "accept-encoding"].includes(lower)) continue;
+          headers[lower] = value;
+        }
+      }
+      headers["x-solver-fetch"] = "1";
+      headers["user-agent"] = SOLVER_UA;
+      try {
+        const upstream = await fetch(target, { headers });
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        sendJson(res, 200, {
+          status: "ok",
+          message: "Fetched",
+          solution: {
+            url: upstream.url || target,
+            status: upstream.status,
+            headers: Object.fromEntries(upstream.headers.entries()),
+            bodyBase64: buf.toString("base64"),
+            userAgent: SOLVER_UA,
+          },
+        });
+      } catch (error) {
+        sendJson(res, 200, { status: "error", message: String(error) });
+      }
+      return;
+    }
+    if (cmd === "request.get") {
+      const target = String(body.url || "");
+      const headers: Record<string, string> = { "x-solver-fetch": "1", "user-agent": SOLVER_UA };
+      if (body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)) {
+        for (const [key, value] of Object.entries(body.headers as Record<string, unknown>)) {
+          const lower = key.toLowerCase();
+          if (typeof value !== "string") continue;
+          if (["cookie", "user-agent", "host", "accept-encoding", "content-length"].includes(lower)) continue;
+          headers[lower] = value;
+        }
+      }
+      try {
+        const upstream = await fetch(target, { headers });
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        sendJson(res, 200, {
+          status: "ok",
+          message: "Success",
+          solution: {
+            url: upstream.url || target,
+            status: upstream.status,
+            headers: Object.fromEntries(upstream.headers.entries()),
+            responseBase64: buf.toString("base64"),
+            cookies: [{ name: "cf_clearance", value: "page-clearance", domain: "127.0.0.1", path: "/" }],
+            userAgent: SOLVER_UA,
+          },
+        });
+      } catch (error) {
+        sendJson(res, 200, { status: "error", message: String(error) });
+      }
+      return;
+    }
+    sendJson(res, 200, { status: "error", message: `Unknown command: ${cmd}` });
     return;
   }
   if (path === "/logo.png") {
@@ -275,6 +426,9 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
         <a class="card" href="/watch.php?id=106"><div class="card__title">Retry News</div></a>
         <a class="card" href="/watch.php?id=108"><div class="card__title">Clappr Sports</div></a>
         <a class="card" href="/watch.php?id=107"><div class="card__title">Big Brother Live</div></a>
+        <a class="card" href="/watch.php?id=109"><div class="card__title">Solver Sports</div></a>
+        <a class="card" href="/watch.php?id=110"><div class="card__title">Challenge Sports</div></a>
+        <a class="card" href="/watch.php?id=111"><div class="card__title">Relay Sports</div></a>
       </body></html>`,
       { "content-type": "text/html; charset=utf-8" },
     );
@@ -363,6 +517,37 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
       }
       if (id === 108 && server === "casting") {
         send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/ldclive-108.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      if (id === 109 && server === "stream") {
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/solver-109.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      if (id === 110 && server === "stream") {
+        if (req.headers["x-solver-fetch"] !== "1") {
+          send(
+            res,
+            403,
+            `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Checking your browser before accessing. Enable JavaScript and cookies to continue.</body></html>`,
+            {
+              "content-type": "text/html; charset=utf-8",
+              "cf-mitigated": "challenge",
+              server: "cloudflare",
+            },
+          );
+          return;
+        }
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/tiestep-110.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
+      if (id === 111 && server === "stream") {
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/relay-111.html"></iframe></body></html>`, {
           "content-type": "text/html",
         });
         return;
@@ -502,6 +687,106 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
   }
   if (path === "/cdn/webm/stream.webm") {
     send(res, 200, Buffer.from("WEBM-DATA-" + "x".repeat(512)), { "content-type": "video/webm" });
+    return;
+  }
+
+  // ---- Solver-backed DaddyLive fixtures ----
+  if (path === "/embed/solver-109.html") {
+    send(
+      res,
+      200,
+      `<html><body><script>const SRC = "${UPSTREAM_ORIGIN}/gated/cdn/dembed/index.m3u8";\nconst EDGE = "${UPSTREAM_ORIGIN}/gated";\nconst CHANNEL = "slug109";</script></body></html>`,
+      { "content-type": "text/html" },
+    );
+    return;
+  }
+  if (path === "/gated/api/playlist-token") {
+    send(
+      res,
+      403,
+      `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Verify you are human. cf-turnstile</body></html>`,
+      { "content-type": "text/html; charset=utf-8", "cf-mitigated": "challenge", server: "cloudflare" },
+    );
+    return;
+  }
+  if (path === "/gated/cdn/dembed/index.m3u8" || path === "/gated/cdn/dembed/variant.m3u8") {
+    const token = url.searchParams.get("t") ?? "";
+    if (req.headers["x-solver-fetch"] !== "1" || !solverTokens.has(token)) {
+      send(res, 403, "solver token required", { "content-type": "text/plain" });
+      return;
+    }
+    if (path.endsWith("index.m3u8")) {
+      send(res, 200, `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=900000\nvariant.m3u8\n`, {
+        "content-type": "application/vnd.apple.mpegurl",
+      });
+    } else {
+      const seqStart = 7;
+      const segments = [1, 2, 3]
+        .map(
+          (i) =>
+            `#EXTINF:6.0,\n${encryptPremiumUri(`${UPSTREAM_ORIGIN}/gated/cdn/dembed/seg${i}.ts`, seqStart + i - 1)}`,
+        )
+        .join("\n");
+      send(
+        res,
+        200,
+        `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:${seqStart}\n${segments}\n`,
+        { "content-type": "application/vnd.apple.mpegurl" },
+      );
+    }
+    return;
+  }
+  {
+    const seg = /^\/gated\/cdn\/dembed\/(seg[123])\.ts$/.exec(path);
+    if (seg) {
+      if (req.headers["x-solver-fetch"] !== "1") {
+        send(res, 403, "solver fetch required", { "content-type": "text/plain" });
+        return;
+      }
+      sendMedia(req, res, tsPackets(`SOLV${seg[1]!.slice(3)}`), "video/mp2t");
+      return;
+    }
+  }
+  if (path === "/embed/tiestep-110.html") {
+    send(res, 200, dlhdEconfigHtml(`${UPSTREAM_ORIGIN}/cdn/challenge/stream.m3u8`), { "content-type": "text/html" });
+    return;
+  }
+  if (path === "/cdn/challenge/stream.m3u8") {
+    const segments = Array.from({ length: 6 }, (_, i) => `#EXTINF:6.0,\nseg.ts?i=${i + 1}`).join("\n");
+    send(res, 200, `#EXTM3U\n#EXT-X-TARGETDURATION:6\n${segments}\n`, {
+      "content-type": "application/vnd.apple.mpegurl",
+    });
+    return;
+  }
+  if (path === "/cdn/challenge/seg.ts") {
+    sendMedia(req, res, tsPackets("CHAL"), "video/mp2t");
+    return;
+  }
+  if (path === "/embed/relay-111.html") {
+    if (req.headers["x-solver-fetch"] !== "1") {
+      send(res, 403, "embed blocked for worker egress", { "content-type": "text/plain" });
+      return;
+    }
+    send(res, 200, dlhdEconfigHtml(`${UPSTREAM_ORIGIN}/cdn/relay111/stream.m3u8`), { "content-type": "text/html" });
+    return;
+  }
+  if (path === "/cdn/relay111/stream.m3u8") {
+    if (req.headers["x-solver-fetch"] !== "1") {
+      send(res, 403, "stream blocked for worker egress", { "content-type": "text/plain" });
+      return;
+    }
+    const segments = Array.from({ length: 6 }, (_, i) => `#EXTINF:6.0,\nseg.ts?i=${i + 1}`).join("\n");
+    send(res, 200, `#EXTM3U\n#EXT-X-TARGETDURATION:6\n${segments}\n`, {
+      "content-type": "application/vnd.apple.mpegurl",
+    });
+    return;
+  }
+  if (path === "/cdn/relay111/seg.ts") {
+    if (req.headers["x-solver-fetch"] !== "1") {
+      send(res, 403, "segment blocked for worker egress", { "content-type": "text/plain" });
+      return;
+    }
+    sendMedia(req, res, tsPackets("RELAY"), "video/mp2t");
     return;
   }
 

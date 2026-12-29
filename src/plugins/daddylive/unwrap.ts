@@ -6,6 +6,7 @@ import { base64ToBytes } from "./crypto";
 const TPIX = new Uint8Array([84, 73, 75, 84, 73, 75, 80, 88]); // TIKTIKPX
 const TRAW = new Uint8Array([84, 73, 75, 84, 73, 75, 82, 65, 87]); // TIKTIKRAW
 const TSGZ = new Uint8Array([84, 73, 75, 84, 73, 75, 84, 83, 71, 90]); // TIKTIKTSGZ
+const TGIF = new Uint8Array([84, 73, 75, 84, 73, 75, 71, 70]); // TIKTIKGF
 
 function ascii(bytes: Uint8Array, start = 0, end = bytes.length): string {
   let out = "";
@@ -373,6 +374,180 @@ function scanTs(buf: Uint8Array): Uint8Array | null {
   return null;
 }
 
+function gifLzwDecode(minCode: number, data: Uint8Array, expectedLen: number): Uint8Array {
+  const clear = 1 << minCode;
+  const eoi = clear + 1;
+  const out = new Uint8Array(expectedLen);
+  let op = 0;
+  const prefix = new Int32Array(4096);
+  const suffix = new Uint8Array(4096);
+  const stack = new Uint8Array(0x10000);
+  let codeSize = minCode + 1;
+  let nextCode = eoi + 1;
+  let prevCode = -1;
+  let firstChar = 0;
+  let bitBuf = 0;
+  let bitCnt = 0;
+  let dataPos = 0;
+  while (op < expectedLen) {
+    while (bitCnt < codeSize) {
+      if (dataPos >= data.length) return out.slice(0, op);
+      bitBuf |= data[dataPos++]! << bitCnt;
+      bitCnt += 8;
+    }
+    const code = bitBuf & ((1 << codeSize) - 1);
+    bitBuf >>= codeSize;
+    bitCnt -= codeSize;
+    if (code === clear) {
+      codeSize = minCode + 1;
+      nextCode = eoi + 1;
+      prevCode = -1;
+      continue;
+    }
+    if (code === eoi) break;
+    if (prevCode < 0) {
+      if (code >= clear) break;
+      out[op++] = code;
+      prevCode = code;
+      firstChar = code;
+      continue;
+    }
+    let sp = 0;
+    let cur = code;
+    if (code === nextCode) {
+      stack[sp++] = firstChar;
+      cur = prevCode;
+    } else if (code > nextCode) {
+      break;
+    }
+    while (cur > eoi) {
+      stack[sp++] = suffix[cur]!;
+      cur = prefix[cur]!;
+    }
+    const c = cur;
+    out[op++] = c;
+    while (sp > 0 && op < expectedLen) out[op++] = stack[--sp]!;
+    if (nextCode < 4096) {
+      prefix[nextCode] = prevCode;
+      suffix[nextCode] = c;
+      nextCode++;
+      if (nextCode === 1 << codeSize && codeSize < 12) codeSize++;
+    }
+    prevCode = code;
+    firstChar = c;
+  }
+  return out.slice(0, op);
+}
+
+/** Decode a GIF image into its per-pixel palette brightness bytes. */
+function gifPixels(buf: Uint8Array): Uint8Array | null {
+  if (buf.length < 14) return null;
+  const sig = ascii(buf, 0, 6);
+  if (sig !== "GIF89a" && sig !== "GIF87a") return null;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const flags = buf[10]!;
+  let pos = 13;
+  let globalTable: Uint8Array | null = null;
+  if (flags & 0x80) {
+    const size = 3 * (1 << ((flags & 7) + 1));
+    globalTable = buf.subarray(pos, pos + size);
+    pos += size;
+  }
+  while (pos < buf.length) {
+    const block = buf[pos++]!;
+    if (block === 0x3b) break;
+    if (block === 0x21) {
+      pos++;
+      while (pos < buf.length) {
+        const sz = buf[pos++]!;
+        if (!sz) break;
+        pos += sz;
+      }
+      continue;
+    }
+    if (block !== 0x2c) return null;
+    const w = view.getUint16(pos + 4, true);
+    const h = view.getUint16(pos + 6, true);
+    const f2 = buf[pos + 8]!;
+    pos += 9;
+    let table = globalTable;
+    if (f2 & 0x80) {
+      const size = 3 * (1 << ((f2 & 7) + 1));
+      table = buf.subarray(pos, pos + size);
+      pos += size;
+    }
+    if (!table || !w || !h) return null;
+    const minCode = buf[pos++]!;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (pos < buf.length) {
+      const sz = buf[pos++]!;
+      if (!sz) break;
+      chunks.push(buf.subarray(pos, pos + sz));
+      total += sz;
+      pos += sz;
+    }
+    const lzw = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      lzw.set(chunk, offset);
+      offset += chunk.length;
+    }
+    let pixels = gifLzwDecode(minCode, lzw, w * h);
+    if (pixels.length < w * h) return null;
+    if (f2 & 0x40) {
+      const dst = new Uint8Array(w * h);
+      const starts = [0, 4, 2, 1];
+      const steps = [8, 8, 4, 2];
+      let src = 0;
+      for (let p = 0; p < 4; p++) {
+        for (let y = starts[p]!; y < h; y += steps[p]!) {
+          dst.set(pixels.subarray(src, src + w), y * w);
+          src += w;
+        }
+      }
+      pixels = dst;
+    }
+    const out = new Uint8Array(w * h);
+    for (let i = 0; i < pixels.length; i++) out[i] = table[pixels[i]! * 3]!;
+    return out;
+  }
+  return null;
+}
+
+async function unwrapGifTs(buf: Uint8Array): Promise<Uint8Array | null> {
+  if (buf.length < 14 || ascii(buf, 0, 4) !== "GIF8") return null;
+  const pixels = gifPixels(buf);
+  if (!pixels) return null;
+  // Undo the byte-stuffing used to keep palette indices valid: ff 01 -> ff,
+  // ff 02 -> 0x31, ff xx -> xx.
+  const unescaped = new Uint8Array(pixels.length);
+  let n = 0;
+  for (let i = 0; i < pixels.length; i++) {
+    const v = pixels[i]!;
+    if (v === 0xff && i + 1 < pixels.length) {
+      const q = pixels[++i]!;
+      unescaped[n++] = q === 0x01 ? 0xff : q === 0x02 ? 0x31 : q;
+    } else {
+      unescaped[n++] = v;
+    }
+  }
+  const data = unescaped.subarray(0, n);
+  let marker = -1;
+  search: for (let i = 0; i + TGIF.length <= data.length; i++) {
+    for (let j = 0; j < TGIF.length; j++) if (data[i + j] !== TGIF[j]) continue search;
+    marker = i;
+    break;
+  }
+  if (marker < 0 || marker + 12 > data.length) return null;
+  const len =
+    ((data[marker + 8]! << 24) | (data[marker + 9]! << 16) | (data[marker + 10]! << 8) | data[marker + 11]!) >>> 0;
+  if (len <= 0 || marker + 12 + len > data.length) return null;
+  const compressed = data.subarray(marker + 12, marker + 12 + len);
+  const ts = await gunzip(compressed);
+  return ts && ts.length && ts[0] === 0x47 ? ts : null;
+}
+
 export async function unwrapWebpMpegTs(buf: Uint8Array): Promise<Uint8Array | null> {
   const candidates: Array<() => Promise<Uint8Array | null> | Uint8Array | null> = [
     () => webpExifTs(buf),
@@ -380,6 +555,7 @@ export async function unwrapWebpMpegTs(buf: Uint8Array): Promise<Uint8Array | nu
     () => unwrapMatchoraPng(buf),
     () => unwrapKwp1Png(buf),
     () => unwrapPixels(buf),
+    () => unwrapGifTs(buf),
     () => markerPayload(buf, TRAW),
     () => markerPayload(buf, TSGZ),
   ];

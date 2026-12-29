@@ -8,9 +8,9 @@ export const daddylivePlugin: VantagePlugin = {
   meta: {
     id: DADDYLIVE_PLUGIN_ID,
     name: "DaddyLive",
-    version: "1.0.0",
+    version: "1.1.0",
     description:
-      "DaddyLive / DLHD channel resolver. Resolves player embeds to HLS with automatic player-server fallback, playlist token minting and wrapped-segment unwrapping.",
+      "DaddyLive / DLHD channel resolver. Resolves player embeds to HLS with automatic player-server fallback, optional Turnstile solver for token-gated dembed players, playlist token minting and wrapped-segment unwrapping.",
     homepage: "https://github.com/Lunatic16/daddylive-stream-resolver",
     options: [
       {

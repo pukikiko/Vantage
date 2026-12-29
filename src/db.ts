@@ -299,6 +299,11 @@ export interface ChannelPageOptions {
   offset: number;
 }
 
+export interface ChannelBulkOptions {
+  search?: string;
+  group?: string;
+}
+
 export interface ChannelPage {
   items: ChannelRow[];
   total: number;
@@ -310,11 +315,8 @@ function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
 
-export async function getChannelPage(
-  db: D1Database,
-  playlistId: string,
-  options: ChannelPageOptions,
-): Promise<ChannelPage> {
+/** Shared playlist + filter WHERE clause for channel listing and bulk updates. */
+function channelFilter(playlistId: string, options: ChannelBulkOptions): { where: string; binds: unknown[] } {
   const clauses = ["playlist_id = ?"];
   const binds: unknown[] = [playlistId];
 
@@ -329,7 +331,15 @@ export async function getChannelPage(
     binds.push(pattern, pattern);
   }
 
-  const where = clauses.join(" AND ");
+  return { where: clauses.join(" AND "), binds };
+}
+
+export async function getChannelPage(
+  db: D1Database,
+  playlistId: string,
+  options: ChannelPageOptions,
+): Promise<ChannelPage> {
+  const { where, binds } = channelFilter(playlistId, options);
   const countRow = await db
     .prepare(`SELECT COUNT(*) AS count FROM channels WHERE ${where}`)
     .bind(...binds)
@@ -345,6 +355,20 @@ export async function getChannelPage(
     limit: options.limit,
     offset: options.offset,
   };
+}
+
+/** Enable or disable every channel in a playlist matching the search/group filter. */
+export async function setChannelsEnabled(
+  db: D1Database,
+  playlistId: string,
+  options: ChannelBulkOptions & { enabled: boolean },
+): Promise<number> {
+  const { where, binds } = channelFilter(playlistId, options);
+  const result = await db
+    .prepare(`UPDATE channels SET enabled = ? WHERE ${where}`)
+    .bind(options.enabled ? 1 : 0, ...binds)
+    .run();
+  return Number(result.meta.changes ?? 0);
 }
 
 export async function getChannelWithPlaylist(

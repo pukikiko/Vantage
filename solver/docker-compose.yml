@@ -1,0 +1,14 @@
+services:
+  daddylive-solver:
+    build: .
+    container_name: vantage-daddylive-solver
+    ports:
+      - "8191:8191"
+    environment:
+      PORT: "8191"
+      # Change this to a long random value and set the same value as
+      # DADDYLIVE_SOLVER_TOKEN on the Worker.
+      SOLVER_TOKEN: "change-me-to-a-long-random-token"
+      SOLVER_HEADLESS: "1"
+    shm_size: "1gb"
+    restart: unless-stopped

@@ -204,7 +204,7 @@ async function loadPlayableHtml(
   channelId: number,
   server: PlayerServer,
   knownEmbedUrl?: string,
-): Promise<{ html: string; embedUrl: string }> {
+): Promise<{ html: string; embedUrl: string; playerUrl: string }> {
   const pageUrl = playerPageUrl(runtime, server, channelId);
   let embedUrl = knownEmbedUrl;
   if (!embedUrl) {
@@ -214,7 +214,7 @@ async function loadPlayableHtml(
   }
   const embedPage = await runtime.net.getText(embedUrl, htmlHeaders(pageUrl));
   const { html, referer } = await fetchEmbedHtmlChain(runtime, embedUrl, embedPage.text);
-  return { html, embedUrl: referer };
+  return { html, embedUrl: referer, playerUrl: pageUrl };
 }
 
 export async function resolveLive(
@@ -222,8 +222,8 @@ export async function resolveLive(
   channelId: number,
   server: PlayerServer,
 ): Promise<ResolvedStream> {
-  const { html, embedUrl } = await loadPlayableHtml(runtime, channelId, server);
-  return await resolveFromHtml(html, { channelId, server, embedUrl }, runtime.net);
+  const { html, embedUrl, playerUrl } = await loadPlayableHtml(runtime, channelId, server);
+  return await resolveFromHtml(html, { channelId, server, embedUrl, playerUrl }, runtime.net);
 }
 
 export async function resolveFromCachedEmbed(
@@ -233,7 +233,11 @@ export async function resolveFromCachedEmbed(
   embedUrl: string,
 ): Promise<ResolvedStream> {
   const loaded = await loadPlayableHtml(runtime, channelId, server, embedUrl);
-  return await resolveFromHtml(loaded.html, { channelId, server, embedUrl: loaded.embedUrl }, runtime.net);
+  return await resolveFromHtml(
+    loaded.html,
+    { channelId, server, embedUrl: loaded.embedUrl, playerUrl: loaded.playerUrl },
+    runtime.net,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +265,7 @@ function pathMeta(playableUrl: string, embedUrl: string): Record<string, string>
 function fromResolved(resolved: ResolvedStream, preferred: PlayerServer): LiveSession {
   const token = resolved.playableUrl.match(/[?&]token=([^&]+)/)?.[1];
   const meta = { ...resolved.meta, ...pathMeta(resolved.playableUrl, resolved.embedUrl) };
+  if (resolved.playerUrl) meta.playerUrl = resolved.playerUrl;
   if (token) meta.token = decodeURIComponent(token);
   return {
     channelId: resolved.channelId,

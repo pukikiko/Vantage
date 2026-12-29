@@ -29,6 +29,7 @@
     channelReqSeq: 0,
     outputRegion: "",
     refreshBusy: false,
+    bulkBusy: false,
     presetBusy: null,
     modal: null,
     lastFocused: null,
@@ -465,6 +466,7 @@
     state.outputRegion = "";
     state.channelsLoading = true;
     state.refreshBusy = false;
+    state.bulkBusy = false;
     renderSidebar();
     renderMain();
     try {
@@ -615,6 +617,7 @@
             <div class="select-wrap"><select id="groupFilter" class="select" aria-label="Filter by group">${renderGroupOptions()}</select></div>
           </div>
         </div>
+        <div id="channelsBulk" class="channels-bulk">${renderChannelsBulk()}</div>
         <div id="channelList" class="channel-list">${renderChannelRows()}</div>
         <div id="channelFooter" class="channel-footer">${renderChannelFooter()}</div>
       </section>
@@ -626,6 +629,32 @@
     const all = state.playlist ? state.playlist.channelCount : total;
     if (state.search.trim() || state.group) return `${fmtCount(total)} of ${fmtCount(all)}`;
     return fmtCount(total || all);
+  }
+
+  function bulkFilterDescription() {
+    const search = state.search.trim();
+    const parts = [];
+    if (search) parts.push(`search “${search}”`);
+    if (state.group) parts.push(`group “${state.group}”`);
+    return parts.join(" in ");
+  }
+
+  function renderChannelsBulk() {
+    if (!state.playlist) return "";
+    const total = state.channelsTotal;
+    const filtered = !(state.search.trim() === "" && !state.group);
+    const busy = !!state.bulkBusy;
+    const unavailable = busy || state.channelsLoading || total === 0;
+    const noun = total === 1 ? "channel" : "channels";
+    const scope = filtered
+      ? `${fmtCount(total)} matching ${noun}`
+      : `${fmtCount(total)} ${noun} in this playlist`;
+    const target = filtered ? "matching" : "all";
+    return `<span class="hint" id="bulkHint">Bulk actions apply to ${esc(scope)}.</span>
+      <div class="bulk-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="bulk-enable" ${unavailable ? "disabled" : ""}>${busy ? '<span class="spinner spinner-sm"></span>' : icon("check", 14)} Enable ${target}</button>
+        <button type="button" class="btn btn-danger-ghost btn-sm" data-action="bulk-disable" ${unavailable ? "disabled" : ""}>${icon("x", 14)} Disable ${target}</button>
+      </div>`;
   }
 
   function renderGroupOptions() {
@@ -823,6 +852,65 @@
     }
   }
 
+  /** Enable or disable every channel matching the current search/group filter. */
+  async function bulkSetChannels(enabled, filter) {
+    const playlist = state.playlist;
+    if (!playlist || state.bulkBusy) return;
+    const pid = playlist.id;
+    state.bulkBusy = true;
+    renderChannelArea();
+    try {
+      const body = { enabled };
+      if (filter.search) body.search = filter.search;
+      if (filter.group) body.group = filter.group;
+      const result = await api(`/api/playlists/${encodeURIComponent(pid)}/channels/bulk`, {
+        method: "POST",
+        body,
+      });
+      if (!state.playlist || state.playlist.id !== pid) return;
+      state.bulkBusy = false;
+      const count = Number(result.updated || 0);
+      toast(`${enabled ? "Enabled" : "Disabled"} ${fmtCount(count)} channel${count === 1 ? "" : "s"}.`, "success");
+      await refreshAllFeedSummary();
+      await reloadChannels();
+    } catch (error) {
+      if (state.playlist && state.playlist.id === pid) {
+        state.bulkBusy = false;
+        renderChannelArea();
+      }
+      throw error;
+    }
+  }
+
+  function currentChannelFilter() {
+    return { search: state.search.trim(), group: state.group };
+  }
+
+  function requestBulkSetChannels(enabled) {
+    const playlist = state.playlist;
+    if (!playlist || state.bulkBusy) return;
+    const total = state.channelsTotal;
+    if (!total) return;
+    const filter = currentChannelFilter();
+    if (enabled) {
+      bulkSetChannels(true, filter).catch((error) => {
+        if (error && error.status === 401) return;
+        toast(error && error.message ? error.message : "Couldn't update channels.", "error");
+      });
+      return;
+    }
+    const description = bulkFilterDescription();
+    const scope = description ? `matching ${esc(description)}` : "in this playlist";
+    const noun = total === 1 ? "channel" : "channels";
+    openConfirmDialog({
+      title: `Disable ${fmtCount(total)} ${noun}?`,
+      messageHtml: `Disables every ${noun} ${scope}. They disappear from player M3Us and their stream links return 404 until re-enabled.`,
+      confirmLabel: "Disable",
+      danger: true,
+      onConfirm: () => bulkSetChannels(false, filter),
+    });
+  }
+
   function renderSkeletonRows() {
     return Array.from({ length: 6 })
       .map(
@@ -855,7 +943,9 @@
     const list = $("#channelList");
     const footer = $("#channelFooter");
     const total = $("#channelTotal");
+    const bulk = $("#channelsBulk");
     if (total) total.innerHTML = channelCountLabel();
+    if (bulk) bulk.innerHTML = renderChannelsBulk();
     if (list) list.innerHTML = renderChannelRows();
     if (footer) footer.innerHTML = renderChannelFooter();
     updateSearchBusy();
@@ -2082,6 +2172,12 @@
             if (sel) sel.value = "";
           }
           reloadChannels();
+          break;
+        case "bulk-enable":
+          requestBulkSetChannels(true);
+          break;
+        case "bulk-disable":
+          requestBulkSetChannels(false);
           break;
         case "play-channel":
           if (actionEl.dataset.channel) openPlayer(actionEl.dataset.channel);

@@ -50,6 +50,7 @@ import {
   normalizePlaylistRegion,
   playlistToJson,
   rotateAllFeedKey,
+  setChannelsEnabled,
   type AllFeedStats,
   type ChannelInitialState,
   type ChannelRow,
@@ -881,6 +882,13 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     return await getPlaylistChannels(env, safeDecode(match[1]!), url);
   }
 
+  // POST /api/playlists/:id/channels/bulk — enable/disable all channels matching a filter
+  match = /^\/api\/playlists\/([^/]+)\/channels\/bulk$/.exec(path);
+  if (match) {
+    if (method !== "POST") return apiError(405, "Method not allowed");
+    return await bulkUpdateChannels(request, env, safeDecode(match[1]!));
+  }
+
   // /api/playlists/:id/channels/:channelId/probe
   match = /^\/api\/playlists\/([^/]+)\/channels\/([^/]+)\/probe$/.exec(path);
   if (match) {
@@ -1069,6 +1077,37 @@ async function getPlaylistChannels(env: Env, playlistId: string, url: URL): Prom
     limit: page.limit,
     offset: page.offset,
     playlistRegion,
+  });
+}
+
+async function bulkUpdateChannels(request: Request, env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  const body = await readJsonObject(request);
+  if (typeof body.enabled !== "boolean") {
+    throw new ApiProblem(400, "enabled must be true or false");
+  }
+  if (body.search !== undefined && body.search !== null && typeof body.search !== "string") {
+    throw new ApiProblem(400, "search must be a string");
+  }
+  if (body.group !== undefined && body.group !== null && typeof body.group !== "string") {
+    throw new ApiProblem(400, "group must be a string");
+  }
+  // Use the same normalization as the channel list endpoint so the bulk
+  // action covers exactly the rows the dashboard filter is showing.
+  const search = truncateUtf8((typeof body.search === "string" ? body.search : "").trim(), 45);
+  const group = (typeof body.group === "string" ? body.group : "").slice(0, 160);
+  const updated = await setChannelsEnabled(env.DB, playlistId, {
+    enabled: body.enabled,
+    search: search || undefined,
+    group: group || undefined,
+  });
+  const refreshed = await getPlaylist(env.DB, playlistId);
+  return safeJson({
+    updated,
+    enabled: body.enabled,
+    filter: { search: search || null, group: group || null },
+    playlist: playlistToJson(refreshed ?? row),
   });
 }
 

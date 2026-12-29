@@ -56,6 +56,8 @@ const ALLOWED_UPSTREAM_HEADERS = new Set([
   "if-range",
   "cache-control",
   "pragma",
+  // Only plugins attach solver clearance cookies explicitly; core relays never do.
+  "cookie",
 ]);
 
 function sanitizeHeaders(input: Record<string, string> | undefined): Headers {

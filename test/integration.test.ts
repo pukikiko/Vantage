@@ -5,8 +5,9 @@ import { ensureSchema } from "../src/db";
 import type { Env } from "../src/env";
 import { toBase64Url } from "../src/http";
 import { resetDaddyliveSessionCache } from "../src/plugins/daddylive/session";
+import { resetSolverCache } from "../src/plugins/daddylive/solver";
 import { resetDaddyliveTokenCache } from "../src/plugins/daddylive/tokens";
-import { TEST_PASSWORD, UPSTREAM_ORIGIN } from "./constants";
+import { TEST_PASSWORD, TEST_SOLVER_TOKEN, UPSTREAM_ORIGIN } from "./constants";
 
 const testEnv = env as unknown as Env;
 const ORIGIN = "https://vantage.test";
@@ -58,6 +59,13 @@ async function upstreamLog(path: string): Promise<Array<{ method: string; url: s
 
 async function resetUpstream(): Promise<void> {
   await fetch(`${UPSTREAM_ORIGIN}/__reset`, { method: "POST" });
+}
+
+async function solverLog(): Promise<
+  Array<{ cmd: string; body: Record<string, any>; headers: Record<string, string> }>
+> {
+  const res = await fetch(`${UPSTREAM_ORIGIN}/__solver_calls`);
+  return (await res.json()) as Array<{ cmd: string; body: Record<string, any>; headers: Record<string, string> }>;
 }
 
 async function createUrlPlaylist(
@@ -443,7 +451,10 @@ describe("player feed + relay security", () => {
     expect(segLog[0]!.headers["referer"]).toBeUndefined();
 
     // ---- Signature / feed key / target enforcement ----
-    const tamperedSig = seg0Url.replace(/sig=([^&]+)/, (_m, sig: string) => `sig=${sig.slice(0, -1)}${sig.endsWith("A") ? "B" : "A"}`);
+    const tamperedSig = seg0Url.replace(
+      /sig=([^&]+)/,
+      (_m, sig: string) => `sig=${sig.slice(0, 8)}${sig[8] === "A" ? "B" : "A"}${sig.slice(9)}`,
+    );
     expect((await fetchFeed(tamperedSig)).status).toBe(403);
     const parsedSeg = new URL(seg0Url);
     const realTarget = parsedSeg.searchParams.get("u")!;
@@ -895,6 +906,67 @@ describe("combined all-playlists feed + channel enable/disable", () => {
     expect(await newFeed.text()).toContain(`/f/${jpP.feedKey}/s/${news.id}?region=weur`);
   });
 
+  it("bulk enables and disables every channel matching the search or group filter", async () => {
+    const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Bulk Filter" });
+    expect(created.res.status).toBe(201);
+    const p = created.data.playlist;
+    const initial = (await getChannels(p.id)).data.items as any[];
+    expect(initial).toHaveLength(6);
+
+    const bulkUrl = `/api/playlists/${p.id}/channels/bulk`;
+    // Validation: auth, method, body and playlist existence.
+    expect((await apiJson(bulkUrl, { method: "POST", body: JSON.stringify({ enabled: false }) }, false)).res.status).toBe(401);
+    expect((await apiJson(bulkUrl, {}, true)).res.status).toBe(405);
+    expect((await apiJson(bulkUrl, { method: "POST", body: JSON.stringify({ enabled: "no" }) })).res.status).toBe(400);
+    expect((await apiJson(bulkUrl, { method: "POST", body: JSON.stringify({ enabled: false, group: 5 }) })).res.status).toBe(400);
+    expect((await apiJson("/api/playlists/missing/channels/bulk", { method: "POST", body: JSON.stringify({ enabled: false }) })).res.status).toBe(404);
+
+    // Disable the whole "News" category (4 of 6 channels).
+    const disabledNews = await apiJson(bulkUrl, {
+      method: "POST",
+      body: JSON.stringify({ enabled: false, group: "News" }),
+    });
+    expect(disabledNews.res.status).toBe(200);
+    expect(disabledNews.data).toMatchObject({ updated: 4, enabled: false, filter: { search: null, group: "News" } });
+    const afterNews = (await getChannels(p.id)).data.items as any[];
+    for (const channel of afterNews) {
+      expect(channel.enabled).toBe(channel.groupTitle === "News" ? false : true);
+    }
+    expect((await apiJson("/api/all-feed")).data).toMatchObject({ enabledChannels: 2, totalChannels: 6 });
+    expect((await fetchFeed(`/f/${p.feedKey}/playlist.m3u`)).headers.get("x-channel-count")).toBe("2");
+
+    // Enable channels whose name matches "news" (2 channels), leaving the others off.
+    const enabledSearch = await apiJson(bulkUrl, {
+      method: "POST",
+      body: JSON.stringify({ enabled: true, search: "news" }),
+    });
+    expect(enabledSearch.res.status).toBe(200);
+    expect(enabledSearch.data).toMatchObject({ updated: 2, enabled: true, filter: { search: "news", group: null } });
+    const afterSearch = (await getChannels(p.id)).data.items as any[];
+    expect(afterSearch.filter((channel) => channel.enabled).map((channel) => channel.name).sort()).toEqual([
+      "News One",
+      "News Two",
+      "Radio Live",
+      "Sports Center",
+    ]);
+
+    // Combined search + group is an intersection: no News One in the Sports group.
+    const combo = await apiJson(bulkUrl, {
+      method: "POST",
+      body: JSON.stringify({ enabled: false, search: "news", group: "Sports" }),
+    });
+    expect(combo.res.status).toBe(200);
+    expect(combo.data.updated).toBe(0);
+    expect((await apiJson("/api/all-feed")).data.enabledChannels).toBe(4);
+
+    // Bulk enable everything (no filter).
+    const enabledAll = await apiJson(bulkUrl, { method: "POST", body: JSON.stringify({ enabled: true }) });
+    expect(enabledAll.res.status).toBe(200);
+    expect(enabledAll.data).toMatchObject({ updated: 6, enabled: true, filter: { search: null, group: null } });
+    expect((await apiJson("/api/all-feed")).data.enabledChannels).toBe(6);
+    expect((await fetchFeed(`/f/${p.feedKey}/playlist.m3u`)).headers.get("x-channel-count")).toBe("6");
+  });
+
   it("keeps channel ids, enabled state and region overrides across a refresh; new channels default enabled", async () => {
     const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "Refresh State" });
     expect(created.res.status).toBe(201);
@@ -979,7 +1051,7 @@ describe("plugins (DaddyLive)", () => {
 
     const created = await createDaddyPlaylist();
     expect(created.res.status).toBe(201);
-    expect(created.data.imported).toBe(7);
+    expect(created.data.imported).toBe(10);
     expect(created.data.egress).toMatchObject({ region: "auto" });
     expect(created.data.playlist).toMatchObject({
       name: "DaddyLive Test",
@@ -987,7 +1059,7 @@ describe("plugins (DaddyLive)", () => {
       sourceUrl: null,
       pluginId: "daddylive",
       pluginOptions: { baseUrl: UPSTREAM_ORIGIN, server: "stream" },
-      channelCount: 7,
+      channelCount: 10,
       region: "auto",
     });
 
@@ -997,13 +1069,19 @@ describe("plugins (DaddyLive)", () => {
       "Offline Channel",
       "Alpha Sports",
       "Cast Sports",
+      "Challenge Sports",
       "Clappr Sports",
+      "Relay Sports",
+      "Solver Sports",
       "Beta News",
       "Retry News",
       "Big Brother Live",
     ]);
     expect(items.map((item) => item.groupTitle)).toEqual([
       "Entertainment - USA Cable",
+      "Sports - International",
+      "Sports - International",
+      "Sports - International",
       "Sports - International",
       "Sports - International",
       "Sports - International",
@@ -1020,10 +1098,10 @@ describe("plugins (DaddyLive)", () => {
     // Feed and combined feed expose plugin channels through the normal relay URLs.
     const feed = await fetchFeed(`/f/${p.feedKey}/playlist.m3u`);
     expect(feed.status).toBe(200);
-    expect(feed.headers.get("x-channel-count")).toBe("7");
+    expect(feed.headers.get("x-channel-count")).toBe("10");
     expect(await feed.text()).toContain(`/f/${p.feedKey}/s/${alpha.id}?region=auto`);
     const allFeed = await apiJson("/api/all-feed");
-    expect(allFeed.data).toMatchObject({ enabledChannels: 7, totalChannels: 7, playlists: 1 });
+    expect(allFeed.data).toMatchObject({ enabledChannels: 10, totalChannels: 10, playlists: 1 });
     expect(await (await fetchFeed(allFeed.data.path)).text()).toContain(`/f/${p.feedKey}/s/${alpha.id}?region=auto`);
 
     // Validation failures.
@@ -1278,6 +1356,121 @@ describe("plugins (DaddyLive)", () => {
     expect(new TextDecoder().decode(segBytes.slice(4, 9))).toBe("CLAP1");
   });
 
+  it("uses the browser solver for Turnstile-gated dembed tokens, encrypted playlists and challenged pages", async () => {
+    const { playlist: p, items } = await setupPlaylist();
+    const solverSports = byName(items, "Solver Sports");
+    const challengeSports = byName(items, "Challenge Sports");
+
+    const res = await fetchFeed(`/f/${p.feedKey}/s/${solverSports.id}?region=auto`);
+    expect(res.status).toBe(200);
+    const master = await res.text();
+    expect(master).toContain("#EXT-X-STREAM-INF");
+    const variantUrls = extractProxyUrls(master);
+    expect(variantUrls).toHaveLength(1);
+    expect(decodeTarget(variantUrls[0]!)).toBe(`${UPSTREAM_ORIGIN}/gated/cdn/dembed/variant.m3u8`);
+
+    const variantRes = await fetchFeed(variantUrls[0]!);
+    expect(variantRes.status).toBe(200);
+    const segUrls = extractProxyUrls(await variantRes.text());
+    expect(segUrls.map((url) => decodeTarget(url))).toEqual([
+      `${UPSTREAM_ORIGIN}/gated/cdn/dembed/seg1.ts`,
+      `${UPSTREAM_ORIGIN}/gated/cdn/dembed/seg2.ts`,
+      `${UPSTREAM_ORIGIN}/gated/cdn/dembed/seg3.ts`,
+    ]);
+
+    const segRes = await fetchFeed(segUrls[0]!);
+    expect(segRes.status).toBe(200);
+    expect(segRes.headers.get("content-type")).toBe("video/mp2t");
+    const segBytes = new Uint8Array(await segRes.arrayBuffer());
+    expect(segBytes[0]).toBe(0x47);
+    expect(new TextDecoder().decode(segBytes.slice(4, 9))).toBe("SOLV1");
+
+    // Direct token mint was attempted once, then the solver minted a cached
+    // token carrying the segment key; master, variant and segment all relayed.
+    expect(await upstreamLog("/gated/api/playlist-token")).toHaveLength(1);
+    const calls = await solverLog();
+    const tokenCalls = calls.filter((call) => call.cmd === "daddylive.playlistToken");
+    expect(tokenCalls).toHaveLength(1);
+    expect(tokenCalls[0]!.body).toMatchObject({
+      pageUrl: `${UPSTREAM_ORIGIN}/stream/stream-109.php`,
+      targetUrl: `${UPSTREAM_ORIGIN}/gated/api/playlist-token?slug=slug109`,
+    });
+    expect(tokenCalls[0]!.headers.authorization).toBe(`Bearer ${TEST_SOLVER_TOKEN}`);
+    const fetchCalls = calls.filter((call) => call.cmd === "daddylive.fetch");
+    expect(fetchCalls.length).toBeGreaterThanOrEqual(3);
+    expect(
+      fetchCalls.some(
+        (call) =>
+          String(call.body.url).includes("/gated/cdn/dembed/index.m3u8") &&
+          String(call.body.url).includes("t=solver-tok-"),
+      ),
+    ).toBe(true);
+    expect(fetchCalls[0]!.body.pageUrl).toBe(`${UPSTREAM_ORIGIN}/stream/stream-109.php`);
+    expect(fetchCalls.every((call) => call.headers.authorization === `Bearer ${TEST_SOLVER_TOKEN}`)).toBe(true);
+
+    // Reset the per-origin solver-required cache so the next channel's direct
+    // 403 is attempted first (separate real origins would not share it).
+    resetSolverCache();
+    const challengeRes = await fetchFeed(`/f/${p.feedKey}/s/${challengeSports.id}?region=auto`);
+    expect(challengeRes.status).toBe(200);
+    const challengeText = await challengeRes.text();
+    expect(challengeText).toContain("#EXTM3U");
+    expect(challengeText).toContain("#EXT-X-TARGETDURATION");
+    const playerLogs = await upstreamLog("/stream/stream-110.php");
+    expect(playerLogs).toHaveLength(2);
+    expect(playerLogs.filter((entry) => entry.headers["x-solver-fetch"] === "1")).toHaveLength(1);
+    const afterCalls = await solverLog();
+    const rawPageCalls = afterCalls.filter(
+      (call) => call.cmd === "daddylive.fetch" && call.body.url === `${UPSTREAM_ORIGIN}/stream/stream-110.php`,
+    );
+    expect(rawPageCalls).toHaveLength(1);
+    expect(rawPageCalls[0]!.body.pageUrl).toBe(`${UPSTREAM_ORIGIN}/stream/stream-110.php`);
+    expect(rawPageCalls[0]!.headers.authorization).toBe(`Bearer ${TEST_SOLVER_TOKEN}`);
+  });
+
+  it("relays blocked embeds, playlists and segments through the solver for non-dembed players", async () => {
+    const { playlist: p, items } = await setupPlaylist();
+    const relay = byName(items, "Relay Sports");
+    resetSolverCache();
+
+    const res = await fetchFeed(`/f/${p.feedKey}/s/${relay.id}?region=auto`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("mpegurl");
+    const playlist = await res.text();
+    const segUrls = extractProxyUrls(playlist);
+    expect(segUrls).toHaveLength(6);
+    expect(segUrls.map((url) => decodeTarget(url))).toEqual(
+      Array.from({ length: 6 }, (_, i) => `${UPSTREAM_ORIGIN}/cdn/relay111/seg.ts?i=${i + 1}`),
+    );
+
+    const seg = await fetchFeed(segUrls[0]!);
+    expect(seg.status).toBe(200);
+    expect(seg.headers.get("content-type")).toBe("video/mp2t");
+    const segBytes = new Uint8Array(await seg.arrayBuffer());
+    expect(segBytes[0]).toBe(0x47);
+    expect(new TextDecoder().decode(segBytes.slice(4, 9))).toBe("RELAY");
+
+    const embedLogs = await upstreamLog("/embed/relay-111.html");
+    expect(embedLogs).toHaveLength(2);
+    expect(embedLogs.filter((entry) => entry.headers["x-solver-fetch"] === "1")).toHaveLength(1);
+
+    const calls = (await solverLog()).filter((call) => call.cmd === "daddylive.fetch");
+    const embedCall = calls.find((call) => call.body.url === `${UPSTREAM_ORIGIN}/embed/relay-111.html`);
+    expect(embedCall).toBeTruthy();
+    expect(embedCall!.body.pageUrl).toBe(`${UPSTREAM_ORIGIN}/embed/relay-111.html`);
+    const playlistCall = calls.find((call) =>
+      String(call.body.url).startsWith(`${UPSTREAM_ORIGIN}/cdn/relay111/stream.m3u8`),
+    );
+    expect(playlistCall).toBeTruthy();
+    expect(playlistCall!.body.pageUrl).toBe(`${UPSTREAM_ORIGIN}/stream/stream-111.php`);
+    const segCall = calls.find((call) =>
+      String(call.body.url).startsWith(`${UPSTREAM_ORIGIN}/cdn/relay111/seg.ts`),
+    );
+    expect(segCall).toBeTruthy();
+    expect(segCall!.body.pageUrl).toBe(`${UPSTREAM_ORIGIN}/stream/stream-111.php`);
+    expect(calls.every((call) => call.headers.authorization === `Bearer ${TEST_SOLVER_TOKEN}`)).toBe(true);
+  });
+
   it("reports failures cleanly when every player fails, probes, disables and refreshes", async () => {
     const { playlist: p, items } = await setupPlaylist();
     const offline = byName(items, "Offline Channel");
@@ -1306,12 +1499,12 @@ describe("plugins (DaddyLive)", () => {
     expect(disabled.res.status).toBe(200);
     expect(disabled.data.channel.enabled).toBe(false);
     expect((await fetchFeed(`/f/${p.feedKey}/s/${alpha.id}?region=auto`)).status).toBe(404);
-    expect((await fetchFeed(`/f/${p.feedKey}/playlist.m3u`)).headers.get("x-channel-count")).toBe("6");
+    expect((await fetchFeed(`/f/${p.feedKey}/playlist.m3u`)).headers.get("x-channel-count")).toBe("9");
 
     // Refresh keeps channel ids and the disabled state.
     const refreshed = await apiJson(`/api/playlists/${p.id}/refresh`, { method: "POST" });
     expect(refreshed.res.status).toBe(200);
-    expect(refreshed.data.imported).toBe(7);
+    expect(refreshed.data.imported).toBe(10);
     const afterRefresh = (await getChannels(p.id)).data.items as any[];
     expect(byName(afterRefresh, "Alpha Sports")).toMatchObject({ id: alpha.id, enabled: false });
 

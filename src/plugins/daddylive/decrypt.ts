@@ -12,6 +12,8 @@ export type ResolvedStream = {
   channelId: number;
   server: PlayerServer;
   embedUrl: string;
+  /** Top-level player page the embed was reached through (used by the browser solver). */
+  playerUrl?: string;
   playableUrl: string;
   mimeType: "application/x-mpegURL" | "video/webm";
   meta: Record<string, string>;
@@ -314,23 +316,24 @@ function decodeChunk(value: string): string {
 }
 
 export function extractCdnLiveTvM3u8(html: string): string | null {
-  const decoder = html.match(/function (\w+)\(s\)\{[^}]*atob/)?.[1];
-  const assign = html.match(
-    new RegExp(`var (\\w+)=((?:${decoder ?? "\\w+"}\\(\\w+\\)\\+?)+);\\s*var _p2pMode`),
-  );
-  if (!decoder || !assign) return null;
+  const decoder = html.match(/function\s+(\w+)\(s\)\{[\s\S]{0,260}?atob\(s\)/)?.[1];
+  if (!decoder) return null;
   const vars = new Map<string, string>();
-  for (const match of html.matchAll(/var (\w+)='([A-Za-z0-9+/=_-]+)'/g)) {
+  for (const match of html.matchAll(/var\s+(\w+)='([A-Za-z0-9+/=_-]+)'/g)) {
     vars.set(match[1]!, match[2]!);
   }
-  try {
-    const url = [...assign[2]!.matchAll(new RegExp(`${decoder}\\((\\w+)\\)`, "g"))]
-      .map((part) => decodeChunk(vars.get(part[1]!) ?? ""))
-      .join("");
-    return url.includes(".m3u8") ? url : null;
-  } catch {
-    return null;
+  const assignRe = new RegExp(`var\\s+(\\w+)=((?:${decoder}\\(\\w+\\)\\+?)+)`, "g");
+  for (const assign of html.matchAll(assignRe)) {
+    try {
+      const url = [...assign[2]!.matchAll(new RegExp(`${decoder}\\((\\w+)\\)`, "g"))]
+        .map((part) => decodeChunk(vars.get(part[1]!) ?? ""))
+        .join("");
+      if (url.includes(".m3u8")) return url;
+    } catch {
+      /* try the next assignment */
+    }
   }
+  return null;
 }
 
 export function extractCdnLiveTvMeta(playableUrl: string): Record<string, string> {
@@ -482,7 +485,34 @@ export async function extractMatchoraPlayable(
   const chMatch = html.match(CH_RE)?.[1] ?? embedUrl.match(/\/channel\/([^\/\?]+)/)?.[1];
   if (!chMatch) return null;
 
-  const hosts = ["https://matchora.to", "https://matchora.pro"];
+  const hosts: string[] = [];
+  const pushHost = (host: string) => {
+    const normalized = host.replace(/\/+$/, "");
+    if (normalized && !hosts.includes(normalized)) hosts.push(normalized);
+  };
+  try {
+    const embedHost = new URL(embedUrl).origin;
+    if (/^https?:\/\/matchora\./i.test(embedHost)) pushHost(embedHost);
+  } catch {
+    /* ignore malformed embed URL */
+  }
+  for (const host of ["https://matchora.st", "https://matchora.pro", "https://matchora.to"]) pushHost(host);
+
+  const resultFor = (data: { url?: string; expires_in?: number; pp?: string }): PlayableResult => {
+    const expiresAt = String(Math.floor(Date.now() / 1000) + (data.expires_in ?? 600));
+    return {
+      playableUrl: data.url!,
+      mimeType: "application/x-mpegURL",
+      meta: {
+        family: "matchora",
+        expiresAt,
+        channel: chMatch,
+        nextPp: data.pp ?? pp,
+      },
+    };
+  };
+
+  let pending: PlayableResult | null = null;
   for (const host of hosts) {
     try {
       const data = await net.getJson<{
@@ -496,24 +526,17 @@ export async function extractMatchoraPlayable(
         Origin: host,
         "User-Agent": USER_AGENT,
       });
-      if (data.ready && data.url) {
-        const expiresAt = String(Math.floor(Date.now() / 1000) + (data.expires_in ?? 600));
-        return {
-          playableUrl: data.url,
-          mimeType: "application/x-mpegURL",
-          meta: {
-            family: "matchora",
-            expiresAt,
-            channel: chMatch,
-            nextPp: data.pp ?? pp,
-          },
-        };
-      }
+      if (typeof data.url !== "string" || !/^https?:\/\//i.test(data.url)) continue;
+      // The API now returns a warming/capacity URL before ready=true. Prefer
+      // an immediately-ready host, otherwise return the first URL we saw so the
+      // relay can attempt it (a 404 "warming" simply cascades to other players).
+      if (data.ready) return resultFor(data);
+      if (!pending) pending = resultFor(data);
     } catch {
       continue;
     }
   }
-  return null;
+  return pending;
 }
 
 export function decodeEhgembxeScript(html: string): string | null {
@@ -674,6 +697,7 @@ export type ResolveContext = {
   channelId: number;
   server: PlayerServer;
   embedUrl: string;
+  playerUrl?: string;
 };
 
 export async function resolveFromHtml(
