@@ -1336,6 +1336,239 @@ describe("EPG proxy", () => {
   });
 });
 
+describe("instance config export/import", () => {
+  it("exports a portable snapshot and restores playlists, channels, state, keys and EPG sources", async () => {
+    const urlP = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", {
+      name: "Export URL",
+      epgUrls: [`${UPSTREAM_ORIGIN}/epg/guide.xml`],
+    });
+    expect(urlP.res.status).toBe(201);
+    const textP = await createTextPlaylist(
+      `#EXTM3U\n#EXTINF:-1 tvg-id="txt" group-title="Local",Text Channel\n${UPSTREAM_ORIGIN}/live/stream.ts\n`,
+      "weur",
+      { name: "Export Text" },
+    );
+    expect(textP.res.status).toBe(201);
+    const pluginP = await apiJson("/api/playlists", {
+      method: "POST",
+      body: JSON.stringify({
+        plugin: "daddylive",
+        name: "Export Plugin",
+        region: "auto",
+        options: { baseUrl: UPSTREAM_ORIGIN, server: "stream" },
+      }),
+    });
+    expect(pluginP.res.status).toBe(201);
+
+    const urlChannels = (await getChannels(urlP.data.playlist.id)).data.items as any[];
+    const news = urlChannels.find((channel) => channel.name === "News One");
+    const custom = await apiJson(`/api/channels/${news.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false, region: "kr" }),
+    });
+    expect(custom.res.status).toBe(200);
+
+    const allBefore = await apiJson("/api/all-feed");
+    expect(allBefore.res.status).toBe(200);
+
+    // Export requires admin authentication.
+    expect((await apiJson("/api/config/export", {}, false)).res.status).toBe(401);
+    const exported = await apiJson("/api/config/export");
+    expect(exported.res.status).toBe(200);
+    expect(exported.res.headers.get("content-disposition")).toMatch(/attachment; filename="vantage-config-\d{4}-\d{2}-\d{2}\.json"/);
+    const config = exported.data;
+    expect(config).toMatchObject({
+      format: "vantage-instance-config",
+      version: 1,
+    });
+    expect(config.playlists).toHaveLength(3);
+    expect(config.settings).toEqual({ allFeedKey: allBefore.data.feedKey });
+    const exportedUrl = config.playlists.find((p: any) => p.id === urlP.data.playlist.id);
+    const exportedText = config.playlists.find((p: any) => p.id === textP.data.playlist.id);
+    const exportedPlugin = config.playlists.find((p: any) => p.id === pluginP.data.playlist.id);
+    expect(exportedUrl).toMatchObject({
+      name: "Export URL",
+      sourceType: "url",
+      sourceUrl: `${UPSTREAM_ORIGIN}/playlist.m3u`,
+      feedKey: urlP.data.playlist.feedKey,
+      region: "jp",
+      epgUrls: [`${UPSTREAM_ORIGIN}/epg/guide.xml`],
+    });
+    expect(exportedUrl.channels).toHaveLength(6);
+    expect(exportedUrl.channels.find((c: any) => c.id === news.id)).toMatchObject({
+      enabled: false,
+      regionOverride: "kr",
+    });
+    expect(exportedText).toMatchObject({
+      sourceType: "text",
+      sourceUrl: null,
+      region: "weur",
+    });
+    expect(exportedText.sourceText).toContain("Text Channel");
+    expect(exportedPlugin).toMatchObject({
+      sourceType: "plugin",
+      pluginId: "daddylive",
+      pluginOptions: { baseUrl: UPSTREAM_ORIGIN, server: "stream" },
+    });
+    expect(exportedPlugin.channels).toHaveLength(10);
+    // Deployment/env secrets are never part of the export.
+    expect(exported.text).not.toMatch(/signing_secret|ADMIN_PASSWORD|SESSION_SECRET|DADDYLIVE_SOLVER_TOKEN/i);
+
+    // Wipe/mutate the instance before importing.
+    await apiJson(`/api/playlists/${urlP.data.playlist.id}`, { method: "DELETE" });
+    await createTextPlaylist(
+      `#EXTM3U\n#EXTINF:-1,Extra Channel\n${UPSTREAM_ORIGIN}/live/stream.ts\n`,
+      "auto",
+      { name: "Extra Temporary" },
+    );
+    const rotated = await apiJson("/api/all-feed/rotate", { method: "POST" });
+    expect(rotated.data.feedKey).not.toBe(allBefore.data.feedKey);
+
+    // Validation errors leave the current instance untouched.
+    expect((await apiJson("/api/config/import", { method: "POST", body: JSON.stringify(config) }, false)).res.status).toBe(401);
+    const wrongFormat = await apiJson("/api/config/import", {
+      method: "POST",
+      body: JSON.stringify({ ...config, format: "not-vantage" }),
+    });
+    expect(wrongFormat.res.status).toBe(400);
+    expect((await apiJson("/api/playlists")).data.playlists).toHaveLength(3);
+
+    const badChannel = JSON.parse(JSON.stringify(config));
+    badChannel.playlists[0].channels[0].sourceUrl = "ftp://not-allowed.example/live.ts";
+    const badImport = await apiJson("/api/config/import", { method: "POST", body: JSON.stringify(badChannel) });
+    expect(badImport.res.status).toBe(400);
+    expect(badImport.data.error).toMatch(/sourceUrl/i);
+    const stillThere = (await apiJson("/api/playlists")).data.playlists as any[];
+    expect(stillThere.map((p) => p.name)).toContain("Extra Temporary");
+
+    // Import replaces the instance with the exported snapshot.
+    const imported = await apiJson("/api/config/import", { method: "POST", body: JSON.stringify(config) });
+    expect(imported.res.status).toBe(200);
+    expect(imported.data).toMatchObject({
+      ok: true,
+      imported: {
+        playlists: 3,
+        channels: 17,
+        allFeedKey: allBefore.data.feedKey,
+      },
+    });
+
+    const restored = (await apiJson("/api/playlists")).data.playlists as any[];
+    expect(restored).toHaveLength(3);
+    expect(restored.map((p) => p.name).sort()).toEqual(["Export Plugin", "Export Text", "Export URL"]);
+    const restoredUrl = restored.find((p) => p.id === urlP.data.playlist.id);
+    expect(restoredUrl).toMatchObject({
+      feedKey: urlP.data.playlist.feedKey,
+      region: "jp",
+      epgUrls: [`${UPSTREAM_ORIGIN}/epg/guide.xml`],
+      channelCount: 6,
+    });
+    const restoredChannels = (await getChannels(restoredUrl.id)).data.items as any[];
+    expect(restoredChannels.find((c) => c.id === news.id)).toMatchObject({
+      enabled: false,
+      regionOverride: "kr",
+      sourceUrl: `${UPSTREAM_ORIGIN}/live/master.m3u8?token=abc`,
+    });
+    const restoredText = restored.find((p) => p.name === "Export Text");
+    expect(restoredText).toMatchObject({ sourceType: "text", region: "weur", channelCount: 1 });
+    const restoredPlugin = restored.find((p) => p.name === "Export Plugin");
+    expect(restoredPlugin).toMatchObject({
+      sourceType: "plugin",
+      pluginId: "daddylive",
+      pluginOptions: { baseUrl: UPSTREAM_ORIGIN, server: "stream" },
+      channelCount: 10,
+    });
+
+    // Feed keys and channel state are live after import.
+    const feed = await fetchFeed(`/f/${restoredUrl.feedKey}/playlist.m3u`);
+    expect(feed.status).toBe(200);
+    expect(feed.headers.get("x-channel-count")).toBe("5");
+    expect(await (await fetchFeed(`/f/${restoredUrl.feedKey}/s/${news.id}?region=jp`)).status).toBe(404);
+    const allAfter = await apiJson("/api/all-feed");
+    expect(allAfter.data).toMatchObject({
+      feedKey: allBefore.data.feedKey,
+      enabledChannels: 16,
+      totalChannels: 17,
+      playlists: 3,
+    });
+    // The invalidated combined key from before the import no longer works.
+    expect((await fetchFeed(rotated.data.path)).status).toBe(404);
+  });
+
+  it("rejects malformed config snapshots with clear 400 errors", async () => {
+    const base = {
+      format: "vantage-instance-config",
+      version: 1,
+      settings: { allFeedKey: null },
+      playlists: [
+        {
+          id: "p_test",
+          name: "Test",
+          feedKey: "fk_" + "A".repeat(43),
+          sourceType: "url",
+          sourceUrl: `${UPSTREAM_ORIGIN}/playlist.m3u`,
+          sourceText: null,
+          pluginId: null,
+          pluginOptions: {},
+          region: "jp",
+          fallbackRegions: [],
+          userAgent: null,
+          referer: null,
+          epgUrls: [],
+          channels: [],
+        },
+      ],
+    };
+    const cases: Array<[unknown, RegExp]> = [
+      [{ ...base, version: 99 }, /version/i],
+      [{ ...base, playlists: "nope" }, /playlists/i],
+      [{ ...base, playlists: [{ ...base.playlists[0], sourceType: "text" }] }, /sourceText/i],
+      [{ ...base, playlists: [{ ...base.playlists[0], pluginId: "missing" }] }, /unknown plugin/i],
+      [{ ...base, playlists: [{ ...base.playlists[0], region: "mars" }] }, /region/i],
+      [
+        {
+          ...base,
+          playlists: [
+            { ...base.playlists[0], id: "p_dup" },
+            { ...base.playlists[0], id: "p_dup", feedKey: "fk_" + "B".repeat(43) },
+          ],
+        },
+        /Duplicate playlist id/i,
+      ],
+      [
+        {
+          ...base,
+          playlists: [
+            {
+              ...base.playlists[0],
+              channels: [
+                {
+                  id: "c_1",
+                  name: "One",
+                  groupTitle: "",
+                  sourceUrl: `${UPSTREAM_ORIGIN}/live/stream.ts`,
+                },
+                {
+                  id: "c_1",
+                  name: "Two",
+                  groupTitle: "",
+                  sourceUrl: `${UPSTREAM_ORIGIN}/live/stream.ts`,
+                },
+              ],
+            },
+          ],
+        },
+        /Duplicate channel id/i,
+      ],
+    ];
+    for (const [body, pattern] of cases) {
+      const res = await apiJson("/api/config/import", { method: "POST", body: JSON.stringify(body) });
+      expect(res.res.status).toBe(400);
+      expect(res.data.error).toMatch(pattern);
+    }
+  });
+});
+
 describe("plugins (DaddyLive)", () => {
   async function createDaddyPlaylist(extra: Record<string, unknown> = {}): Promise<ApiResult> {
     return await apiJson("/api/playlists", {

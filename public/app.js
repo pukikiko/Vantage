@@ -2192,6 +2192,59 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Instance config export / import
+  // ---------------------------------------------------------------------------
+
+  function exportConfig() {
+    window.location.assign("/api/config/export");
+  }
+
+  function importConfigFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onerror = () => toast("Couldn't read that file.", "error");
+    reader.onload = () => {
+      let config;
+      try {
+        config = JSON.parse(String(reader.result || ""));
+      } catch (_) {
+        toast("That file isn't valid JSON.", "error");
+        return;
+      }
+      if (
+        !config ||
+        typeof config !== "object" ||
+        config.format !== "vantage-instance-config" ||
+        config.version !== 1 ||
+        !Array.isArray(config.playlists)
+      ) {
+        toast("Unsupported config file. Export a config from Vantage first.", "error");
+        return;
+      }
+      const playlists = config.playlists;
+      const channels = playlists.reduce((sum, playlist) => {
+        const items = playlist && Array.isArray(playlist.channels) ? playlist.channels : [];
+        return sum + items.length;
+      }, 0);
+      openConfirmDialog({
+        title: "Import instance config?",
+        messageHtml: `Replaces every playlist and channel on this instance with the file's <strong>${fmtCount(playlists.length)} playlist${playlists.length === 1 ? "" : "s"}</strong> and <strong>${fmtCount(channels)} channel${channels === 1 ? "" : "s"}</strong>, including feed keys, enabled state and EPG sources. Deployment secrets are not changed.`,
+        confirmLabel: "Import and replace",
+        danger: true,
+        onConfirm: async () => {
+          const result = await api("/api/config/import", { method: "POST", body: config });
+          toast(
+            `Imported ${fmtCount(result.imported.playlists)} playlists and ${fmtCount(result.imported.channels)} channels.`,
+            "success",
+          );
+          window.setTimeout(() => window.location.reload(), 500);
+        },
+      });
+    };
+    reader.readAsText(file);
+  }
+
+  // ---------------------------------------------------------------------------
   // Presets + global events
   // ---------------------------------------------------------------------------
 
@@ -2243,6 +2296,17 @@
         case "open-add":
           openPlaylistModal("add");
           break;
+        case "export-config":
+          exportConfig();
+          break;
+        case "import-config": {
+          const input = $("#importConfigFile");
+          if (input) {
+            input.value = "";
+            input.click();
+          }
+          break;
+        }
         case "open-add-plugin":
           openPlaylistModal("add", { pluginId: actionEl.dataset.plugin });
           break;
@@ -2381,6 +2445,12 @@
         return;
       }
       if (!target.id) return;
+      if (target.id === "importConfigFile") {
+        const file = target.files && target.files[0];
+        target.value = "";
+        if (file) importConfigFile(file);
+        return;
+      }
       if (target.id === "outputRegion") {
         state.outputRegion = target.value;
         updateOutputUrlUI();

@@ -24,6 +24,8 @@
         <span class="brand-name">Vantage</span>
       </a>
       <div class="topbar-right">
+        <button class="btn btn-ghost btn-sm" type="button" data-action="export-config" title="Download instance configuration">Export</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-action="import-config" title="Import instance configuration">Import</button>
         <button class="btn btn-ghost btn-sm" type="button" data-action="open-lab">Regions</button>
         <button class="btn btn-ghost btn-sm btn-signout" type="button" data-action="logout" title="Sign out">
           <span>Sign out</span>
@@ -51,6 +53,7 @@
   </div>
 
   <div id="modalRoot"></div>
+  <input id="importConfigFile" type="file" accept=".json,application/json" hidden>
   <div id="toasts" class="toasts" aria-live="polite"></div>
 </body>
 </html>

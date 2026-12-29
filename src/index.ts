@@ -66,11 +66,16 @@ import {
   gzipText,
   loadEpgGuide,
   parseStoredEpgUrls,
+  resetEpgCache,
   sanitizeEpgUrls,
   type EpgChannel,
   type EpgSourceTask,
   type EpgStats,
 } from "./epg";
+import { exportInstanceConfig, importInstanceConfig, InstanceConfigError } from "./instance";
+import { resetDaddyliveSessionCache } from "./plugins/daddylive/session";
+import { resetDaddyliveTokenCache } from "./plugins/daddylive/tokens";
+import { resetSolverCache } from "./plugins/daddylive/solver";
 import {
   apiError,
   applyCors,
@@ -128,6 +133,7 @@ import {
 export { Egress };
 
 const VERSION = "1.0.0";
+const MAX_CONFIG_IMPORT_BYTES = 20 * 1024 * 1024;
 
 const PRESETS: Array<{
   id: string;
@@ -412,13 +418,14 @@ async function serveEpgGuide(request: Request, env: Env, options: ServeEpgOption
   const version = computeEpgVersion(options.tasks, options.channels);
   const rawGzip = options.gzipSuffix;
   const needsBody = method !== "HEAD";
-  const wantXml = needsBody && !rawGzip;
 
   let result: Awaited<ReturnType<typeof loadEpgGuide>>;
   try {
+    // Keep large guides compressed in memory; plain `.xml` responses are
+    // decompressed as a stream instead of materializing a second huge string.
     result = await loadEpgGuide(env, options.scopeKey, version, options.channels, options.tasks, {
       force: options.force,
-      wantXml,
+      wantXml: false,
     });
   } catch (error) {
     console.error("EPG generation failed:", error);
@@ -437,8 +444,12 @@ async function serveEpgGuide(request: Request, env: Env, options: ServeEpgOption
   if (needsBody) {
     if (rawGzip) {
       body = result.gzip ?? (result.xml ? await gzipText(result.xml) : new Uint8Array());
+    } else if (result.xml) {
+      body = result.xml;
+    } else if (result.gzip) {
+      body = new Response(result.gzip).body!.pipeThrough(new DecompressionStream("gzip"));
     } else {
-      body = result.xml ?? (result.gzip ? await decompressGzipBytes(result.gzip) : "");
+      body = "";
     }
   }
 
@@ -507,11 +518,6 @@ async function handleAllEpgRequest(
     tasks,
     gzipSuffix,
   });
-}
-
-async function decompressGzipBytes(bytes: Uint8Array): Promise<string> {
-  const stream = new Response(bytes).body!.pipeThrough(new DecompressionStream("gzip"));
-  return await new Response(stream).text();
 }
 
 async function getPlaylistEpgStatus(env: Env, playlistId: string): Promise<Response> {
@@ -668,9 +674,12 @@ function allFeedSummary(key: string, stats: AllFeedStats) {
 // API request helpers
 // ---------------------------------------------------------------------------
 
-async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
+async function readJsonObject(
+  request: Request,
+  limitBytes = MAX_PLAYLIST_BYTES + 512 * 1024,
+): Promise<Record<string, unknown>> {
   const raw = await request.text();
-  if (new TextEncoder().encode(raw).byteLength > MAX_PLAYLIST_BYTES + 512 * 1024) {
+  if (new TextEncoder().encode(raw).byteLength > limitBytes) {
     throw new ApiProblem(413, "Request body is too large");
   }
   let parsed: unknown;
@@ -1160,6 +1169,40 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         channelPageLimit: CHANNEL_PAGE_LIMIT,
       },
     });
+  }
+
+  // GET /api/config/export — download a portable snapshot of the instance.
+  if (path === "/api/config/export") {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    const config = await exportInstanceConfig(env);
+    const date = config.exportedAt.slice(0, 10);
+    return new Response(JSON.stringify(config, null, 2), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": `attachment; filename="vantage-config-${date}.json"`,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-robots-tag": "noindex, nofollow",
+      },
+    });
+  }
+
+  // POST /api/config/import — replace playlists/channels/settings from a snapshot.
+  if (path === "/api/config/import") {
+    if (method !== "POST") return apiError(405, "Method not allowed");
+    const body = await readJsonObject(request, MAX_CONFIG_IMPORT_BYTES);
+    try {
+      const imported = await importInstanceConfig(env, body);
+      resetEpgCache();
+      resetDaddyliveSessionCache();
+      resetDaddyliveTokenCache();
+      resetSolverCache();
+      return safeJson({ ok: true, imported });
+    } catch (error) {
+      if (error instanceof InstanceConfigError) throw new ApiProblem(400, error.message);
+      throw error;
+    }
   }
 
   // /api/plugins — installed server-side plugins

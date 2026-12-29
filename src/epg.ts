@@ -19,11 +19,27 @@ const EPG_SOURCE_TIMEOUT_MS = 25_000;
 const EPG_PAST_HOURS = 6;
 const EPG_FUTURE_HOURS = 72;
 const EPG_CACHE_TTL_SECONDS = 30 * 60;
+// Bump when matching/rewriting behavior changes so existing cached guides and
+// stored status are invalidated even if channels/sources are unchanged.
+const EPG_GUIDE_REVISION = 2;
 const EPG_FETCH_USER_AGENT =
   "Mozilla/5.0 (compatible; VantageEPG/1.0; +https://workers.cloudflare.com/)";
 
 export const DADDYLIVE_EPG_SOURCE =
   "https://raw.githubusercontent.com/Mikoshi-nyudo/dlhd/main/epgs/daddylive-channels-epg.xml.gz";
+
+// The pre-filtered DaddyLive guide covers most channels, but some channels are
+// missing from it (or only have an empty channel entry). These smaller
+// epgshare01 UK/Ireland ripper files fill in a useful slice of the rest while
+// staying comfortably within the Worker CPU budget. Channels with listings
+// from an earlier source are never overwritten. Larger sources (US2/CA2) can
+// still be added per playlist via custom `epgUrls`.
+export const DADDYLIVE_FALLBACK_EPG_SOURCES = [
+  "https://epgshare01.online/epgshare01/epg_ripper_UK1.xml.gz",
+  "https://epgshare01.online/epgshare01/epg_ripper_IE1.xml.gz",
+];
+
+export const DADDYLIVE_EPG_SOURCES = [DADDYLIVE_EPG_SOURCE, ...DADDYLIVE_FALLBACK_EPG_SOURCES];
 
 // Country-targeted auto sources. Both Open-EPG and epg.lat use XMLTV ids that
 // mostly follow the iptv-org `<Name>.<country>` convention, and their display
@@ -38,6 +54,14 @@ export const COUNTRY_EPG_SOURCES: Record<string, string[]> = {
     "https://www.open-epg.com/files/korea.xml.gz",
     "https://epg.lat/files/kr.xml.gz",
   ],
+};
+
+// Explicit iptv-org tvg-id → upstream XMLTV id aliases where the source uses a
+// different id/name convention (e.g. Open-EPG's romanized Japanese feed names).
+const EPG_ID_ALIASES: Record<string, string[]> = {
+  "NHKGeneralTV.jp": ["NHK1.jp", "1NHK1.jp"],
+  "TVTokyo.jp": ["TerebiDongJing1.jp"],
+  "Weathernews.jp": ["LiVE.jp"],
 };
 
 export interface EpgChannel {
@@ -98,7 +122,7 @@ export function resolvePlaylistEpgSources(config: PlaylistEpgConfig, channels: E
   const explicit = (config.epgUrls ?? []).map((url) => url.trim()).filter(Boolean);
   if (explicit.length) return dedupeStrings(explicit).slice(0, MAX_EPG_SOURCES);
 
-  if (config.pluginId === "daddylive") return [DADDYLIVE_EPG_SOURCE];
+  if (config.pluginId === "daddylive") return [...DADDYLIVE_EPG_SOURCES];
 
   const codes = new Set<string>();
   for (const channel of channels) {
@@ -172,7 +196,7 @@ export function computeEpgVersion(tasks: EpgSourceTask[], allChannels: EpgChanne
     const ids = task.channels.map((channel) => channel.epgId).sort().join(",");
     return `${task.url}\u0001${ids}`;
   });
-  const text = `${channels.join("\u0002")}\u0003${sources.join("\u0003")}`;
+  const text = `${channels.join("\u0002")}\u0003${sources.join("\u0003")}\u0004${EPG_GUIDE_REVISION}`;
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
   for (let i = 0; i < text.length; i++) {
@@ -219,11 +243,15 @@ const GENERIC_TOKENS = new Set([
   "feed",
   "stream",
   "streams",
+  "cinema",
   "src01",
   "cjk",
 ]);
 
+const FEED_SUFFIX_TOKENS = new Set(["east", "west", "pacific", "central", "mountain", "national"]);
+
 const LANGUAGE_TOKENS = new Set(["korean", "english", "japanese", "chinese"]);
+const LANGUAGE_CODE_TOKENS = new Set(["ko", "en", "cjk"]);
 
 function decodeXmlEntities(value: string): string {
   return value
@@ -257,11 +285,59 @@ function normalizeTokens(value: string): string[] {
 }
 
 function isTrailingNoiseToken(token: string): boolean {
-  if (REGION_TOKENS.has(token) || GENERIC_TOKENS.has(token) || LANGUAGE_TOKENS.has(token)) return true;
-  if (token === "ko" || token === "en" || token === "cjk") return true;
+  if (
+    REGION_TOKENS.has(token) ||
+    GENERIC_TOKENS.has(token) ||
+    FEED_SUFFIX_TOKENS.has(token) ||
+    LANGUAGE_TOKENS.has(token) ||
+    LANGUAGE_CODE_TOKENS.has(token)
+  ) {
+    return true;
+  }
   return /^(us|uk|ca|au|nz|de|fr|es|it|pl|nl|pt|tr|ru|in|pk|se|dk|no|fi|be|ch|at|ro|bg|gr|hr|rs|cz|sk|hu|il|za|sg|my|id|ph|ie|jp|kr|mx|br|ar) ?\d+$/.test(
     token,
   );
+}
+
+/**
+ * Normalize common channel-name aliases used across EPG providers:
+ * Nat Geo → National Geographic, JR → Junior, `U and Dave` → `Dave`, etc.
+ */
+function applyTokenAliases(tokens: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token === "natgeo") {
+      out.push("national", "geographic");
+    } else if (token === "nat" && tokens[i + 1] === "geo") {
+      out.push("national", "geographic");
+      i++;
+    } else if (token === "jr") {
+      out.push("junior");
+    } else if (token === "mysterie") {
+      out.push("mystery");
+    } else if (token === "one") {
+      out.push("1");
+    } else if (token === "two") {
+      out.push("2");
+    } else if (token === "tcm") {
+      out.push("turner", "classic", "movies");
+    } else if (token === "hgtv") {
+      out.push("home", "and", "garden", "television");
+    } else if (token === "ahc") {
+      out.push("american", "heroes", "channel");
+    } else if (token === "wetv") {
+      out.push("we");
+    } else if (token === "nick" && tokens.length === 1) {
+      out.push("nickelodeon");
+    } else {
+      out.push(token);
+    }
+  }
+  // "U and Dave" / "U and GOLD" are rebranded UK channels; match them by the
+  // trailing channel name.
+  if (out.length >= 3 && out[0] === "u" && out[1] === "and") return out.slice(2);
+  return out;
 }
 
 interface NameVariants {
@@ -269,41 +345,81 @@ interface NameVariants {
 }
 
 function nameVariants(value: string): NameVariants {
-  const tokens = normalizeTokens(value);
   const keys = new Map<string, number>();
   const add = (parts: string[], quality: number) => {
     const key = parts.join("");
-    if (key.length < 3) return;
+    // Two-character keys are real channels (CW, FX, E4); single letters are
+    // too ambiguous to match safely.
+    if (key.length < 2) return;
     const score = quality * 1000 + parts.length * 10 + Math.min(key.length, 99);
     if (score > (keys.get(key) ?? -1)) keys.set(key, score);
   };
 
-  add(tokens, 3);
+  const addSet = (rawTokens: string[], quality: number) => {
+    const tokens = applyTokenAliases(rawTokens);
+    if (!tokens.length) return;
+    add(tokens, quality);
 
-  // Trim trailing region/quality/language/generic tokens.
-  const trimmed = [...tokens];
-  while (trimmed.length && isTrailingNoiseToken(trimmed[trimmed.length - 1]!)) trimmed.pop();
-  add(trimmed, 2);
+    // Trim trailing region/quality/language/generic tokens.
+    const trimmed = [...tokens];
+    while (trimmed.length && isTrailingNoiseToken(trimmed[trimmed.length - 1]!)) trimmed.pop();
+    add(trimmed, Math.max(1, quality - 1));
 
-  // Also ignore generic channel words and language adjectives anywhere.
-  const genericRemoved = tokens.filter(
-    (token) => !GENERIC_TOKENS.has(token) && !LANGUAGE_TOKENS.has(token) && token !== "ko" && token !== "en",
-  );
-  if (genericRemoved.length !== tokens.length) {
-    add(genericRemoved, 1);
-    const genericTrimmed = [...genericRemoved];
-    while (genericTrimmed.length && isTrailingNoiseToken(genericTrimmed[genericTrimmed.length - 1]!)) {
-      genericTrimmed.pop();
+    // Also ignore generic channel words and language adjectives anywhere.
+    const genericRemoved = tokens.filter(
+      (token) =>
+        !GENERIC_TOKENS.has(token) &&
+        !LANGUAGE_TOKENS.has(token) &&
+        !LANGUAGE_CODE_TOKENS.has(token) &&
+        token !== "and",
+    );
+    if (genericRemoved.length !== tokens.length) {
+      add(genericRemoved, 1);
+      const genericTrimmed = [...genericRemoved];
+      while (genericTrimmed.length && isTrailingNoiseToken(genericTrimmed[genericTrimmed.length - 1]!)) {
+        genericTrimmed.pop();
+      }
+      add(genericTrimmed, 1);
     }
-    add(genericTrimmed, 1);
+
+    if (trimmed.length > 1 && trimmed[0] === "the") add(trimmed.slice(1), Math.max(1, quality - 1));
+    if (tokens.length > 1 && tokens[0] === "the") add(tokens.slice(1), Math.max(1, quality - 1));
+  };
+
+  addSet(normalizeTokens(value), 3);
+
+  // Parenthetical aliases: "AHC (American Heroes Channel)", "Réseau des
+  // Sports (RDS)".
+  const bracketMatches = value.matchAll(/[\(\[]([^)\]]+)[\)\]]/g);
+  for (const match of bracketMatches) {
+    const inner = match[1]?.trim();
+    if (inner && inner.length <= 60) addSet(normalizeTokens(inner), 2);
+  }
+  const prefixStripped = value.replace(/^[A-Za-z0-9&+]{2,6}\s*[-–—:]\s+/, "");
+  if (prefixStripped !== value) addSet(normalizeTokens(prefixStripped), 2);
+
+  // Slash/pipe-separated aliases: "MGM+ USA / Epix".
+  if (/[\/|]/.test(value)) {
+    for (const segment of value.split(/\s*[\/|]\s*/)) {
+      if (segment.trim()) addSet(normalizeTokens(segment), 2);
+    }
   }
 
-  if (trimmed.length > 1 && trimmed[0] === "the") {
-    add(trimmed.slice(1), 2);
+  // Dash-qualified regional feeds: "CTV Two - London/Windsor" → "CTV Two".
+  if (/ [-–—] /.test(value)) {
+    const head = value.split(/\s+[-–—]\s+/)[0]?.trim();
+    if (head) addSet(normalizeTokens(head), 2);
   }
-  if (tokens.length > 1 && tokens[0] === "the") {
-    add(tokens.slice(1), 2);
+
+  // Treat "+" (normalized to "plus") as "and" for names like
+  // "Crime+ Investigation" vs "Crime and Investigation".
+  const base = applyTokenAliases(normalizeTokens(value));
+  if (base.includes("plus")) addSet(base.map((token) => (token === "plus" ? "and" : token)), 2);
+  // "Starz Kids & Family" vs "Starz Kids HD".
+  if (base.length >= 3 && base.at(-2) === "and" && base.at(-1) === "family") {
+    addSet(base.slice(0, -2), 2);
   }
+
   return { keys };
 }
 
@@ -317,18 +433,19 @@ interface TargetMatcher {
   byId: Map<string, TargetCandidate>;
   byIdLower: Map<string, TargetCandidate>;
   byName: Map<string, Array<{ candidate: TargetCandidate; score: number }>>;
-  mapped: Set<string>;
+  /** Targets that already received at least one programme in this source task. */
+  locked: Set<string>;
 }
 
 function buildTargetMatcher(candidates: EpgChannel[]): TargetMatcher {
   const byId = new Map<string, TargetCandidate>();
   const byIdLower = new Map<string, TargetCandidate>();
   const byName = new Map<string, Array<{ candidate: TargetCandidate; score: number }>>();
-  const mapped = new Set<string>();
+  const locked = new Set<string>();
 
   for (const channel of candidates) {
     const base = channel.epgId.includes("@") ? channel.epgId.slice(0, channel.epgId.indexOf("@")) : channel.epgId;
-    const idKeys = [...new Set([channel.epgId, base].filter(Boolean))];
+    const idKeys = [...new Set([channel.epgId, base, ...(EPG_ID_ALIASES[base] ?? [])].filter(Boolean))];
     const variants = new Map<string, number>();
     for (const name of [channel.name, channel.tvgName ?? ""].filter(Boolean)) {
       for (const [key, score] of nameVariants(name).keys) {
@@ -347,7 +464,7 @@ function buildTargetMatcher(candidates: EpgChannel[]): TargetMatcher {
     }
   }
 
-  return { byId, byIdLower, byName, mapped };
+  return { byId, byIdLower, byName, locked };
 }
 
 /**
@@ -357,8 +474,7 @@ function buildTargetMatcher(candidates: EpgChannel[]): TargetMatcher {
 function matchSourceChannelToTargets(channel: SourceChannel, matcher: TargetMatcher): string[] {
   const exact = matcher.byId.get(channel.id) ?? matcher.byIdLower.get(channel.id.toLowerCase());
   if (exact) {
-    if (matcher.mapped.has(exact.channel.epgId)) return [];
-    matcher.mapped.add(exact.channel.epgId);
+    if (matcher.locked.has(exact.channel.epgId)) return [];
     return [exact.channel.epgId];
   }
 
@@ -376,7 +492,7 @@ function matchSourceChannelToTargets(channel: SourceChannel, matcher: TargetMatc
     const hits = matcher.byName.get(key);
     if (!hits) continue;
     for (const hit of hits) {
-      if (matcher.mapped.has(hit.candidate.channel.epgId)) continue;
+      if (matcher.locked.has(hit.candidate.channel.epgId)) continue;
       const combined = sourceScore + hit.score;
       if (combined > (bestByCandidate.get(hit.candidate) ?? -1)) {
         bestByCandidate.set(hit.candidate, combined);
@@ -387,14 +503,14 @@ function matchSourceChannelToTargets(channel: SourceChannel, matcher: TargetMatc
 
   // Keep the strongest matches so a weak generic key cannot attach unrelated
   // channels when a more specific name matched. Ties cover duplicate channel
-  // names across playlists.
+  // names across playlists. Mapping is only locked once a programme is emitted,
+  // so a channel definition without listings cannot shadow a later source.
   let top = -1;
   for (const score of bestByCandidate.values()) if (score > top) top = score;
   const out: string[] = [];
   for (const [candidate, score] of bestByCandidate) {
     if (score < top - 1) continue;
-    if (matcher.mapped.has(candidate.channel.epgId)) continue;
-    matcher.mapped.add(candidate.channel.epgId);
+    if (matcher.locked.has(candidate.channel.epgId)) continue;
     out.push(candidate.channel.epgId);
   }
   return out;
@@ -545,36 +661,6 @@ function isGzip(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
 
-async function readBytesWithLimit(response: Response, maxBytes: number): Promise<Uint8Array> {
-  const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error("EPG source is too large");
-  }
-  if (!response.body) return new Uint8Array();
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw new Error("EPG source is too large");
-    }
-    chunks.push(value);
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
-}
-
 interface FetchedSource {
   stream: ReadableStream<Uint8Array>;
 }
@@ -604,12 +690,65 @@ async function fetchEpgSource(env: Env, url: string): Promise<FetchedSource> {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`HTTP ${response.status}`);
   }
-  const bytes = await readBytesWithLimit(response, MAX_EPG_SOURCE_BYTES);
-  let stream = new Response(bytes).body;
-  if (!stream) throw new Error("Empty EPG source");
-  if (isGzip(bytes)) {
-    stream = stream.pipeThrough(new DecompressionStream("gzip"));
+  if (!response.body) throw new Error("Empty EPG source");
+
+  const reader = response.body.getReader();
+  let prefix: Uint8Array[] = [];
+  let prefixBytes = 0;
+  let total = 0;
+  let done = false;
+  while (prefixBytes < 2 && !done) {
+    const chunk = await reader.read();
+    if (chunk.done) {
+      done = true;
+      break;
+    }
+    if (!chunk.value || !chunk.value.byteLength) continue;
+    prefix.push(chunk.value);
+    prefixBytes += chunk.value.byteLength;
+    total += chunk.value.byteLength;
+    if (total > MAX_EPG_SOURCE_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error("EPG source is too large");
+    }
   }
+  const firstByte = prefix[0]?.[0] ?? 0;
+  const secondByte = prefix[0]?.[1] ?? prefix[1]?.[0] ?? 0;
+  const gzip = firstByte === 0x1f && secondByte === 0x8b;
+
+  let stream = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      for (const chunk of prefix) streamController.enqueue(chunk);
+      prefix = [];
+      if (done) streamController.close();
+    },
+    async pull(streamController) {
+      try {
+        while (true) {
+          const { value, done: finished } = await reader.read();
+          if (finished) {
+            streamController.close();
+            return;
+          }
+          if (!value || !value.byteLength) continue;
+          total += value.byteLength;
+          if (total > MAX_EPG_SOURCE_BYTES) {
+            streamController.error(new Error("EPG source is too large"));
+            await reader.cancel().catch(() => undefined);
+            return;
+          }
+          streamController.enqueue(value);
+          return;
+        }
+      } catch (error) {
+        streamController.error(error);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason).catch(() => undefined);
+    },
+  });
+  if (gzip) stream = stream.pipeThrough(new DecompressionStream("gzip"));
   return { stream };
 }
 
@@ -617,12 +756,24 @@ async function fetchEpgSource(env: Env, url: string): Promise<FetchedSource> {
 // Guide building
 // ---------------------------------------------------------------------------
 
-export async function buildEpgGuide(
+export interface EpgCompressedBuildResult {
+  gzip: Uint8Array;
+  stats: EpgStats;
+  version: string;
+}
+
+/**
+ * Build the guide and compress it directly through a streaming gzip
+ * CompressionStream. Programmes are written in bounded batches instead of
+ * assembling a multi-megabyte XML string first, keeping Worker memory usage
+ * low even for the 900-channel DaddyLive guide.
+ */
+export async function buildEpgGuideCompressed(
   env: Env,
   allChannels: EpgChannel[],
   tasks: EpgSourceTask[],
   options: { nowMs?: number } = {},
-): Promise<EpgBuildResult> {
+): Promise<EpgCompressedBuildResult> {
   const nowMs = options.nowMs ?? Date.now();
   const windowStart = nowMs - EPG_PAST_HOURS * 60 * 60 * 1000;
   const windowEnd = nowMs + EPG_FUTURE_HOURS * 60 * 60 * 1000;
@@ -639,92 +790,151 @@ export async function buildEpgGuide(
   const channelsWithProgrammes = new Set<string>();
   const sourceStats: EpgSourceStats[] = [];
   const generatedAt = new Date(nowMs).toISOString();
-  const parts: string[] = [
-    `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<tv generator-info-name="Vantage IPTV Proxy" generated-at="${generatedAt}">`,
-  ];
-  for (const channel of targetChannels) {
-    parts.push(`  <channel id="${escapeXmlAttribute(channel.epgId)}">`);
-    parts.push(`    <display-name>${escapeXmlText(channel.name)}</display-name>`);
-    parts.push(`  </channel>`);
-  }
+
+  const compression = new CompressionStream("gzip");
+  const writer = compression.writable.getWriter();
+  const encoder = new TextEncoder();
+  const gzipPromise = (async () => {
+    const reader = compression.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  })();
+
+  let batch: string[] = [];
+  let batchChars = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    const text = batch.join("");
+    batch = [];
+    batchChars = 0;
+    await writer.write(encoder.encode(text));
+  };
+  const push = async (text: string) => {
+    batch.push(text);
+    batchChars += text.length;
+    if (batchChars >= 64 * 1024) await flush();
+  };
+  const pushLine = (line = "") => push(`${line}\n`);
+
   let programmeCount = 0;
 
-  for (const task of tasks) {
-    const candidates = targetChannels.filter(
-      (channel) =>
-        !mapped.has(channel.epgId) && task.channels.some((eligible) => eligible.epgId === channel.epgId),
-    );
-    if (!candidates.length) {
-      sourceStats.push({ url: task.url, ok: true, channels: 0, matchedChannels: 0, programmes: 0 });
-      continue;
+  try {
+    await pushLine(`<?xml version="1.0" encoding="UTF-8"?>`);
+    await pushLine(`<tv generator-info-name="Vantage IPTV Proxy" generated-at="${generatedAt}">`);
+    for (const channel of targetChannels) {
+      await pushLine(`  <channel id="${escapeXmlAttribute(channel.epgId)}">`);
+      await pushLine(`    <display-name>${escapeXmlText(channel.name)}</display-name>`);
+      await pushLine(`  </channel>`);
     }
 
-    let sourceChannelsCount = 0;
-    const sourceToEpgIds = new Map<string, string[]>();
-    const matcher = buildTargetMatcher(candidates);
-    let taskProgrammes = 0;
+    for (const task of tasks) {
+      const candidates = targetChannels.filter(
+        (channel) =>
+          !mapped.has(channel.epgId) && task.channels.some((eligible) => eligible.epgId === channel.epgId),
+      );
+      if (!candidates.length) {
+        sourceStats.push({ url: task.url, ok: true, channels: 0, matchedChannels: 0, programmes: 0 });
+        continue;
+      }
 
-    try {
-      const fetched = await fetchEpgSource(env, task.url);
-      for await (const element of iterXmltvElements(fetched.stream)) {
-        if (element.tag === "channel") {
-          const parsed = parseChannelBlock(element.block);
-          if (!parsed) continue;
-          sourceChannelsCount++;
-          const matchedIds = matchSourceChannelToTargets(parsed, matcher);
-          if (matchedIds.length) {
-            for (const epgId of matchedIds) mapped.add(epgId);
-            const existing = sourceToEpgIds.get(parsed.id);
-            if (existing) existing.push(...matchedIds);
-            else sourceToEpgIds.set(parsed.id, matchedIds);
-          }
-        } else {
-          const sourceChannelId = attribute(element.block, "channel");
-          if (!sourceChannelId) continue;
-          const epgIds = sourceToEpgIds.get(sourceChannelId);
-          if (!epgIds || !epgIds.length) continue;
-          const start = parseProgrammeTime(attribute(element.block, "start"));
-          const stop = parseProgrammeTime(attribute(element.block, "stop"));
-          if (start == null) continue;
-          const effectiveStop = stop ?? start + 60 * 60 * 1000;
-          if (effectiveStop < windowStart || start > windowEnd) continue;
-          for (const epgId of epgIds) {
-            const rewritten = rewriteProgrammeChannel(element.block, epgId);
-            if (!rewritten) continue;
-            parts.push(`  ${rewritten.trim()}`);
-            channelsWithProgrammes.add(epgId);
-            programmeCount++;
-            taskProgrammes++;
+      let sourceChannelsCount = 0;
+      const sourceToEpgIds = new Map<string, string[]>();
+      const matcher = buildTargetMatcher(candidates);
+      const ownerByEpgId = new Map<string, string>();
+      let taskProgrammes = 0;
+
+      try {
+        const fetched = await fetchEpgSource(env, task.url);
+        for await (const element of iterXmltvElements(fetched.stream)) {
+          if (element.tag === "channel") {
+            const parsed = parseChannelBlock(element.block);
+            if (!parsed) continue;
+            sourceChannelsCount++;
+            const matchedIds = matchSourceChannelToTargets(parsed, matcher);
+            if (matchedIds.length) {
+              const existing = sourceToEpgIds.get(parsed.id);
+              if (existing) {
+                for (const id of matchedIds) if (!existing.includes(id)) existing.push(id);
+              } else {
+                sourceToEpgIds.set(parsed.id, matchedIds);
+              }
+            }
+          } else {
+            const sourceChannelId = attribute(element.block, "channel");
+            if (!sourceChannelId) continue;
+            const epgIds = sourceToEpgIds.get(sourceChannelId);
+            if (!epgIds || !epgIds.length) continue;
+            const start = parseProgrammeTime(attribute(element.block, "start"));
+            const stop = parseProgrammeTime(attribute(element.block, "stop"));
+            if (start == null) continue;
+            const effectiveStop = stop ?? start + 60 * 60 * 1000;
+            if (effectiveStop < windowStart || start > windowEnd) continue;
+            for (const epgId of epgIds) {
+              const owner = ownerByEpgId.get(epgId);
+              if (owner && owner !== sourceChannelId) continue;
+              const rewritten = rewriteProgrammeChannel(element.block, epgId);
+              if (!rewritten) continue;
+              if (!owner) {
+                // First source channel that actually yields a programme wins
+                // and locks the target for the rest of this source task.
+                ownerByEpgId.set(epgId, sourceChannelId);
+                matcher.locked.add(epgId);
+                mapped.add(epgId);
+              }
+              await pushLine(`  ${rewritten.trim()}`);
+              channelsWithProgrammes.add(epgId);
+              programmeCount++;
+              taskProgrammes++;
+            }
           }
         }
+        sourceStats.push({
+          url: task.url,
+          ok: true,
+          channels: sourceChannelsCount,
+          matchedChannels: matcher.locked.size,
+          programmes: taskProgrammes,
+        });
+      } catch (error) {
+        sourceStats.push({
+          url: task.url,
+          ok: false,
+          error: error instanceof Error ? error.message : "Failed to fetch EPG source",
+          channels: sourceChannelsCount,
+          matchedChannels: matcher.locked.size,
+          programmes: taskProgrammes,
+        });
       }
-      sourceStats.push({
-        url: task.url,
-        ok: true,
-        channels: sourceChannelsCount,
-        matchedChannels: matcher.mapped.size,
-        programmes: taskProgrammes,
-      });
-    } catch (error) {
-      sourceStats.push({
-        url: task.url,
-        ok: false,
-        error: error instanceof Error ? error.message : "Failed to fetch EPG source",
-        channels: sourceChannelsCount,
-        matchedChannels: matcher.mapped.size,
-        programmes: taskProgrammes,
-      });
     }
+
+    await pushLine(`</tv>`);
+    await flush();
+    await writer.close();
+  } catch (error) {
+    try {
+      await writer.abort();
+    } catch {
+      // ignore
+    }
+    await gzipPromise.catch(() => undefined);
+    throw error;
   }
 
-  parts.push(`</tv>`);
-  parts.push("");
-  const xml = parts.join("\n");
-  // Release the element array early; the joined string is the only large copy
-  // that needs to survive into gzip/cache/response handling.
-  parts.length = 0;
-
+  const gzip = await gzipPromise;
   const stats: EpgStats = {
     generatedAt,
     totalChannels: targetChannels.length,
@@ -734,9 +944,24 @@ export async function buildEpgGuide(
     sources: sourceStats,
   };
   return {
-    xml,
+    gzip,
     stats,
     version: computeEpgVersion(tasks, allChannels),
+  };
+}
+
+/** Convenience wrapper returning plain XML (used by tests/tools). */
+export async function buildEpgGuide(
+  env: Env,
+  allChannels: EpgChannel[],
+  tasks: EpgSourceTask[],
+  options: { nowMs?: number } = {},
+): Promise<EpgBuildResult> {
+  const built = await buildEpgGuideCompressed(env, allChannels, tasks, options);
+  return {
+    xml: await decompressGzipText(built.gzip),
+    stats: built.stats,
+    version: built.version,
   };
 }
 
@@ -864,9 +1089,10 @@ export async function loadEpgGuide(
     }
   }
 
-  const built = await buildEpgGuide(env, channels, tasks, { nowMs: options.nowMs });
-  const gzip = await gzipText(built.xml);
-  rememberInMemory(key, built.xml, gzip, built.stats, now + EPG_CACHE_TTL_SECONDS * 1000);
+  const built = await buildEpgGuideCompressed(env, channels, tasks, { nowMs: options.nowMs });
+  const gzip = built.gzip;
+  const xml = wantXml ? await decompressGzipText(gzip) : null;
+  if (xml) rememberInMemory(key, xml, gzip, built.stats, now + EPG_CACHE_TTL_SECONDS * 1000);
 
   const api = cacheApi();
   if (api) {
@@ -886,7 +1112,7 @@ export async function loadEpgGuide(
     }
   }
 
-  return { xml: wantXml ? built.xml : null, gzip, stats: built.stats, cacheHit: false };
+  return { xml, gzip, stats: built.stats, cacheHit: false };
 }
 
 async function decompressGzipText(bytes: Uint8Array): Promise<string> {

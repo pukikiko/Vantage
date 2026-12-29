@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildEpgTasks,
   computeEpgVersion,
-  DADDYLIVE_EPG_SOURCE,
+  DADDYLIVE_EPG_SOURCES,
   extractM3uEpgUrls,
   parseStoredEpgUrls,
   resolvePlaylistEpgSources,
@@ -84,9 +84,10 @@ describe("EPG helpers", () => {
       ),
     ).toEqual(["https://custom.example/epg.xml"]);
 
-    expect(resolvePlaylistEpgSources({ pluginId: "daddylive", sourceUrl: null, epgUrls: [] }, [channel("337", "TLC")])).toEqual([
-      DADDYLIVE_EPG_SOURCE,
-    ]);
+    expect(resolvePlaylistEpgSources({ pluginId: "daddylive", sourceUrl: null, epgUrls: [] }, [channel("337", "TLC")])).toEqual(
+      DADDYLIVE_EPG_SOURCES,
+    );
+    expect(DADDYLIVE_EPG_SOURCES.length).toBeGreaterThan(1);
 
     const jpSources = resolvePlaylistEpgSources({ pluginId: null, sourceUrl: null, epgUrls: [] }, jp);
     expect(jpSources).toEqual(

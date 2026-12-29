@@ -10,6 +10,7 @@ Everything is private by default:
 - **Per-channel enable/disable** controls which channels appear in client playlists and whether their relays respond. Channels start enabled, and state survives playlist refreshes. The dashboard also offers **bulk enable/disable** for every channel matching the current search or category filter.
 - **Plugins** extend Vantage with new channel sources and stream resolvers. A built-in [DaddyLive plugin](#daddylive-plugin) resolves dlive/DLHD channels to playable HLS without leaving Vantage.
 - **EPG (XMLTV guide)**: every player M3U advertises a proxied XMLTV guide covering all enabled channels. Guide data is fetched from free public XMLTV sources, matched by `tvg-id` / channel name, filtered and remapped to Vantage channel IDs, and served from a capability URL with caching and gzip.
+- **Instance config export/import**: download a JSON snapshot of playlists, channels, enabled/region state, EPG sources and feed keys, and import it to restore or migrate an instance.
 - **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
 - **Public pages** (sign-in) contain no description of what the application does.
 
@@ -117,13 +118,22 @@ The combined feed advertises `https://<your-worker>/all/<allFeedKey>.xml`. Both 
   1. Per-playlist custom EPG source URLs (`epgUrls`, max 8, editable in **Settings → EPG sources** or via the API). Custom sources override auto selection.
   2. `url-tvg` / `x-tvg-url` headers discovered when an M3U is ingested from a URL or pasted content.
   3. Built-in automatic sources when no custom source is set:
-     - **DaddyLive** plugin playlists use [Mikoshi-nyudo/dlhd](https://github.com/Mikoshi-nyudo/dlhd)'s DaddyLive guide (regenerated upstream; ~400 of 900 channel names match current listings).
+     - **DaddyLive** plugin playlists use [Mikoshi-nyudo/dlhd](https://github.com/Mikoshi-nyudo/dlhd)'s DaddyLive guide (regenerated upstream), with [epgshare01](https://epgshare01.online/epgshare01/) UK and Ireland ripper files filling gaps for channels missing from that guide. Larger country sources can be added as custom `epgUrls` if needed.
      - **Japan** and **South Korea** country playlists use [Open-EPG](https://www.open-epg.com/) and [epg.lat](https://epg.lat/) country guides.
      - Other regions/playlists need custom EPG URLs (one XMLTV URL per line in Settings).
 - **Caching**: generated guides are cached for 30 minutes in the Worker isolate and Cloudflare Cache API, so players reuse one build. `POST /api/playlists/:id/epg/refresh` (or **Refresh guide** in the dashboard) rebuilds immediately and records per-source stats. Response headers include `X-EPG-Cache: HIT|MISS`, `X-EPG-Channels`, `X-EPG-Mapped`, `X-EPG-Matched` and `X-EPG-Programmes`.
 - **Dashboard**: the Player M3U and All playlists panels show the guide URL with **Copy guide** and **Refresh guide** actions plus the matched-channel/programme counts and last update.
 
 EPG upstreams are public third-party services and can change or rate-limit; coverage depends on which channels each source covers. All guide source URLs go through the same URL-safety checks as playlists (private hosts are blocked unless `ALLOW_PRIVATE_HOSTS=true`).
+
+### Export / import instance config
+
+The top bar has **Export** and **Import** actions (APIs: `GET /api/config/export`, `POST /api/config/import`; admin session required).
+
+- **Export** downloads `vantage-config-YYYY-MM-DD.json` containing every playlist (URL source, pasted M3U text, plugin id/options), its per-playlist settings and EPG sources, every channel with `enabled` / region override / metadata, and the combined-feed key. Deployment secrets (`ADMIN_PASSWORD`, `SESSION_SECRET`, solver token) and the signing secret are **not** exported.
+- **Import** validates the entire snapshot before changing anything, then replaces all playlists/channels and the combined-feed key (plus clears cached plugin sessions and EPG statuses). The dashboard asks for confirmation and reloads after import. Feed keys, channel ids and combined-feed key are preserved from the file, so existing player/EPG URLs keep working after migrating an instance.
+- Limits: import body up to 20 MB, 200 playlists and 20,000 channels overall; each channel's source URL (http/https or valid `plugin://`) and playlist source/EPG/plugin options are validated with the same rules as normal creation.
+- The exported file contains capability keys (feed URLs) and pasted source credentials if any — treat it as sensitive.
 
 ### Player authentication
 
@@ -307,6 +317,8 @@ All admin endpoints require the session cookie from `POST /api/auth/login` (`{"p
 | `POST` | `/api/auth/logout` | Clear session cookie |
 | `GET` | `/api/auth/session` | `{configured, authenticated}` |
 | `GET` | `/api/config` | Regions, presets, limits, defaults |
+| `GET` | `/api/config/export` | Download a JSON snapshot of playlists, channels, EPG sources, state and feed keys |
+| `POST` | `/api/config/import` | Validate and replace the instance from an exported snapshot |
 | `GET` | `/api/plugins` | Installed plugins with metadata, option schema and capabilities |
 | `GET` | `/api/all-feed` | Combined-feed key, path, enabled/total channel counts and playlist count |
 | `POST` | `/api/all-feed/rotate` | Issue a new combined-feed key |
@@ -350,6 +362,7 @@ src/
   signing.ts   HMAC signing for relay URLs
   db.ts        D1 schema + queries
   epg.ts       XMLTV source fetching, matching, filtering/remapping and guide caching
+  instance.ts  Instance config export/import validation and apply
   http.ts      URL safety, response helpers, base64url
   regions.ts   Region catalog + validation
   env.ts       Bindings and constants
