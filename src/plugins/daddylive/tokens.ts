@@ -53,6 +53,7 @@ async function mint(runtime: DaddyliveRuntime, edge: string, slug: string, refer
     const data = await runtime.net.getJson<{ token?: string; ttl?: number }>(
       `${edge}/api/playlist-token?slug=${encodeURIComponent(slug)}`,
       { "User-Agent": USER_AGENT, Origin: origin, Referer: referer },
+      4_000,
     );
     if (!data.token) {
       blockedUntil.set(key, Date.now() + 5 * 60 * 1000);

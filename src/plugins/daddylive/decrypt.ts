@@ -28,7 +28,7 @@ export interface HubConfig {
 
 export interface ResolveNetwork {
   getText(url: string, headers?: Record<string, string>): Promise<{ text: string; url: string; status: number }>;
-  getJson<T = unknown>(url: string, headers?: Record<string, string>): Promise<T>;
+  getJson<T = unknown>(url: string, headers?: Record<string, string>, timeoutMs?: number): Promise<T>;
   getBytes(url: string, headers?: Record<string, string>): Promise<{ bytes: Uint8Array; status: number }>;
 }
 
@@ -69,7 +69,9 @@ export function extractInnerFrameUrl(html: string, baseUrl: string): string | nu
 }
 
 export function htmlMayContainPlayable(html: string): boolean {
-  return /#EXTM3U|SIGNED_URL|ENCRYPTED_CONFIG|window\._econfig|streamUrl:|var _\w+=\[|var\s+_gr\w+=\[|function \w+\(s\)\{[^}]*atob|<source[^>]+\/webm\/|player\.load\(\{source:|https:\/\/[^"'`\s]+\.m3u8|\/premium\d+\/index\.m3u8|api\/playlist-token\?slug=|matchora|PP\s*=\s*"|tims-\d+\.sytes\.net|ehgembxe/.test(
+  // Obfuscated XOR arrays always start with numbers; requiring a digit avoids
+  // stopping iframe chains on generic scripts such as `var _0x4a6f9b=[]`.
+  return /#EXTM3U|SIGNED_URL|ENCRYPTED_CONFIG|window\._econfig|streamUrl:|var _\w+=\[\s*\d|var\s+_gr\w+=\[\s*\d|function \w+\(s\)\{[^}]*atob|<source[^>]+\/webm\/|player\.load\(\{source:|https:\/\/[^"'`\s]+\.m3u8|\/premium\d+\/index\.m3u8|api\/playlist-token\?slug=|matchora|PP\s*=\s*"|tims-\d+\.sytes\.net|ehgembxe/.test(
     html,
   );
 }
@@ -367,6 +369,37 @@ export function extractIgniteShipM3u8(html: string): string | null {
   return url.startsWith("http") && url.includes(".m3u8") ? url : null;
 }
 
+// Clappr-backed players (e.g. luvas.click) embed a plain JSON config:
+//   const CONFIG={"urls":["https://cdn.example/live/index.m3u8?..."],...};
+const CLAPPR_CONFIG_RE = /const\s+(?:window\.)?CONFIG\s*=\s*(\{[\s\S]*?\});/;
+
+export interface ClapprConfig {
+  urls: string[];
+  expires?: string;
+}
+
+export function extractClapprConfig(html: string): ClapprConfig | null {
+  const raw = html.match(CLAPPR_CONFIG_RE)?.[1];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { urls?: unknown; expires?: unknown };
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.urls)) return null;
+    const urls = parsed.urls.filter((url): url is string => typeof url === "string" && /^https?:\/\//i.test(url));
+    if (urls.length === 0) return null;
+    const expires =
+      typeof parsed.expires === "number" || typeof parsed.expires === "string"
+        ? String(parsed.expires)
+        : undefined;
+    return expires ? { urls, expires } : { urls };
+  } catch {
+    return null;
+  }
+}
+
+export function extractClapprStream(html: string): string | null {
+  return extractClapprConfig(html)?.urls[0] ?? null;
+}
+
 const DADDY3_ATOB_RE = /atob\('([^']+)'\)/;
 const DADDY3_M3U8_RE = /https:\/\/[^"'`\s]+\/three\/secure\/[0-9a-f]{32}\/\d+\/premium\d+\/index\.m3u8/;
 
@@ -568,6 +601,15 @@ export async function extractPlayableFromHtml(html: string): Promise<PlayableRes
       playableUrl: tiestepUrl,
       mimeType: "application/x-mpegURL",
       meta: { family: "tiestep", ...extractTiestepMeta(html) },
+    };
+  }
+  const clappr = extractClapprConfig(html);
+  if (clappr) {
+    const expires = clappr.expires ?? clappr.urls[0]!.match(/[?&]e=(\d+)/)?.[1];
+    return {
+      playableUrl: clappr.urls[0]!,
+      mimeType: "application/x-mpegURL",
+      meta: { family: "clappr", ...(expires ? { expiresAt: expires } : {}) },
     };
   }
   const epiUrl = extractEpiembedsM3u8(html);

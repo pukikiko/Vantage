@@ -273,6 +273,7 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
         <a class="card" href="/watch.php?id=103"><div class="card__title">Cast Sports</div></a>
         <a class="card" href="/watch.php?id=104"><div class="card__title">Offline Channel</div></a>
         <a class="card" href="/watch.php?id=106"><div class="card__title">Retry News</div></a>
+        <a class="card" href="/watch.php?id=108"><div class="card__title">Clappr Sports</div></a>
         <a class="card" href="/watch.php?id=107"><div class="card__title">Big Brother Live</div></a>
       </body></html>`,
       { "content-type": "text/html; charset=utf-8" },
@@ -360,7 +361,42 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
         });
         return;
       }
+      if (id === 108 && server === "casting") {
+        send(res, 200, `<html><body><iframe id="thatframe" src="${origin}/embed/ldclive-108.html"></iframe></body></html>`, {
+          "content-type": "text/html",
+        });
+        return;
+      }
       send(res, 200, "<html><body>no embed here</body></html>", { "content-type": "text/html" });
+      return;
+    }
+  }
+  if (path === "/embed/ldclive-108.html") {
+    send(res, 200, `<html><body><iframe src="${UPSTREAM_ORIGIN}/embed/clappr-108.html"></iframe></body></html>`, {
+      "content-type": "text/html",
+    });
+    return;
+  }
+  if (path === "/embed/clappr-108.html") {
+    send(
+      res,
+      200,
+      `<html><body><script>const CONFIG={"urls":["${UPSTREAM_ORIGIN}/cdn/clappr/index.m3u8?e=1893456000"],"channel":"C108","expires":1893456000};</script></body></html>`,
+      { "content-type": "text/html" },
+    );
+    return;
+  }
+  if (path === "/cdn/clappr/index.m3u8") {
+    const segments = Array.from({ length: 6 }, (_, i) => `#EXTINF:3.0,\n108-seg-${i + 1}.js`).join("\n");
+    send(res, 200, `#EXTM3U\n#EXT-X-TARGETDURATION:3\n${segments}\n`, {
+      "content-type": "application/vnd.apple.mpegurl",
+    });
+    return;
+  }
+  {
+    const seg = /^\/cdn\/clappr\/108-seg-(\d+)\.js$/.exec(path);
+    if (seg) {
+      sendMedia(req, res, tsPackets(`CLAP${seg[1]!}`), "application/octet-stream");
       return;
     }
   }

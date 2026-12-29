@@ -979,7 +979,7 @@ describe("plugins (DaddyLive)", () => {
 
     const created = await createDaddyPlaylist();
     expect(created.res.status).toBe(201);
-    expect(created.data.imported).toBe(6);
+    expect(created.data.imported).toBe(7);
     expect(created.data.egress).toMatchObject({ region: "auto" });
     expect(created.data.playlist).toMatchObject({
       name: "DaddyLive Test",
@@ -987,7 +987,7 @@ describe("plugins (DaddyLive)", () => {
       sourceUrl: null,
       pluginId: "daddylive",
       pluginOptions: { baseUrl: UPSTREAM_ORIGIN, server: "stream" },
-      channelCount: 6,
+      channelCount: 7,
       region: "auto",
     });
 
@@ -997,12 +997,14 @@ describe("plugins (DaddyLive)", () => {
       "Offline Channel",
       "Alpha Sports",
       "Cast Sports",
+      "Clappr Sports",
       "Beta News",
       "Retry News",
       "Big Brother Live",
     ]);
     expect(items.map((item) => item.groupTitle)).toEqual([
       "Entertainment - USA Cable",
+      "Sports - International",
       "Sports - International",
       "Sports - International",
       "News & Weather",
@@ -1018,10 +1020,10 @@ describe("plugins (DaddyLive)", () => {
     // Feed and combined feed expose plugin channels through the normal relay URLs.
     const feed = await fetchFeed(`/f/${p.feedKey}/playlist.m3u`);
     expect(feed.status).toBe(200);
-    expect(feed.headers.get("x-channel-count")).toBe("6");
+    expect(feed.headers.get("x-channel-count")).toBe("7");
     expect(await feed.text()).toContain(`/f/${p.feedKey}/s/${alpha.id}?region=auto`);
     const allFeed = await apiJson("/api/all-feed");
-    expect(allFeed.data).toMatchObject({ enabledChannels: 6, totalChannels: 6, playlists: 1 });
+    expect(allFeed.data).toMatchObject({ enabledChannels: 7, totalChannels: 7, playlists: 1 });
     expect(await (await fetchFeed(allFeed.data.path)).text()).toContain(`/f/${p.feedKey}/s/${alpha.id}?region=auto`);
 
     // Validation failures.
@@ -1243,6 +1245,39 @@ describe("plugins (DaddyLive)", () => {
     expect(await upstreamLog("/embed/hub-107.html")).toHaveLength(1);
   });
 
+  it("follows nested iframes into a Clappr JSON config and relays .js-named TS segments", async () => {
+    const { playlist: p, items } = await setupPlaylist();
+    const clappr = byName(items, "Clappr Sports");
+
+    const res = await fetchFeed(`/f/${p.feedKey}/s/${clappr.id}?region=auto`);
+    expect(res.status).toBe(200);
+    const segUrls = extractProxyUrls(await res.text());
+    expect(segUrls).toHaveLength(6);
+    expect(segUrls.map((url) => decodeTarget(url))).toEqual(
+      Array.from({ length: 6 }, (_, i) => `${UPSTREAM_ORIGIN}/cdn/clappr/108-seg-${i + 1}.js`),
+    );
+
+    // stream + cast + plus pages have no embed; casting leads through two
+    // iframes (ldclive -> clappr CONFIG) to the stream.
+    expect(await upstreamLog("/stream/stream-108.php")).toHaveLength(1);
+    expect(await upstreamLog("/cast/stream-108.php")).toHaveLength(1);
+    expect(await upstreamLog("/plus/stream-108.php")).toHaveLength(1);
+    expect(await upstreamLog("/casting/stream-108.php")).toHaveLength(1);
+    expect(await upstreamLog("/embed/ldclive-108.html")).toHaveLength(1);
+    expect(await upstreamLog("/embed/clappr-108.html")).toHaveLength(1);
+    const playlistLogs = await upstreamLog("/cdn/clappr/index.m3u8");
+    expect(playlistLogs).toHaveLength(1);
+    expect(String(playlistLogs[0]!.headers["referer"])).toBe(`${UPSTREAM_ORIGIN}/embed/clappr-108.html`);
+
+    const seg = await fetchFeed(segUrls[0]!);
+    expect(seg.status).toBe(200);
+    expect(seg.headers.get("content-type")).toBe("video/mp2t");
+    expect(seg.headers.get("x-stream-kind")).toBe("mpegts");
+    const segBytes = new Uint8Array(await seg.arrayBuffer());
+    expect(segBytes[0]).toBe(0x47);
+    expect(new TextDecoder().decode(segBytes.slice(4, 9))).toBe("CLAP1");
+  });
+
   it("reports failures cleanly when every player fails, probes, disables and refreshes", async () => {
     const { playlist: p, items } = await setupPlaylist();
     const offline = byName(items, "Offline Channel");
@@ -1250,9 +1285,14 @@ describe("plugins (DaddyLive)", () => {
 
     const failed = await fetchFeed(`/f/${p.feedKey}/s/${offline.id}?region=auto`);
     expect(failed.status).toBe(502);
-    expect(await failed.text()).toMatch(/no embed iframe|failed/i);
+    const failedText = await failed.text();
+    expect(failedText).toMatch(/No DaddyLive player could start channel 104/);
+    expect(failedText).toMatch(/PLAYER 1 \(stream\)/);
+    expect(failedText).toMatch(/PLAYER 2 \(cast\)/);
+    expect(failedText).toMatch(/no embed iframe on .* page/);
     const failedProbe = await apiJson(`/api/playlists/${p.id}/channels/${offline.id}/probe?region=auto`);
     expect(failedProbe.res.status).toBe(502);
+    expect(failedProbe.data.error).toMatch(/No DaddyLive player could start channel 104/);
 
     const probe = await apiJson(`/api/playlists/${p.id}/channels/${alpha.id}/probe?region=auto`);
     expect(probe.res.status).toBe(200);
@@ -1266,12 +1306,12 @@ describe("plugins (DaddyLive)", () => {
     expect(disabled.res.status).toBe(200);
     expect(disabled.data.channel.enabled).toBe(false);
     expect((await fetchFeed(`/f/${p.feedKey}/s/${alpha.id}?region=auto`)).status).toBe(404);
-    expect((await fetchFeed(`/f/${p.feedKey}/playlist.m3u`)).headers.get("x-channel-count")).toBe("5");
+    expect((await fetchFeed(`/f/${p.feedKey}/playlist.m3u`)).headers.get("x-channel-count")).toBe("6");
 
     // Refresh keeps channel ids and the disabled state.
     const refreshed = await apiJson(`/api/playlists/${p.id}/refresh`, { method: "POST" });
     expect(refreshed.res.status).toBe(200);
-    expect(refreshed.data.imported).toBe(6);
+    expect(refreshed.data.imported).toBe(7);
     const afterRefresh = (await getChannels(p.id)).data.items as any[];
     expect(byName(afterRefresh, "Alpha Sports")).toMatchObject({ id: alpha.id, enabled: false });
 

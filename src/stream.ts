@@ -853,7 +853,7 @@ export async function probeChannel(
       const response = await plugin.stream.handle(pluginCtx);
       if (!response.ok) {
         const message = (await response.text().catch(() => "")) || "Stream probe failed";
-        return { ok: false, status: 502, error: message.slice(0, 400) };
+        return { ok: false, status: 502, error: message.slice(0, 900) };
       }
       await response.body?.cancel().catch(() => undefined);
       return {

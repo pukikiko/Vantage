@@ -12,7 +12,7 @@ import { createRuntime } from "./runtime";
 import {
   DEFAULT_SERVER,
   isPlayerServer,
-  PLAYER_IDS,
+  playerLabel,
   upstreamRuleFor,
   type PlayerServer,
 } from "./servers";
@@ -91,40 +91,68 @@ export async function handleDaddyliveStream(ctx: PluginStreamContext): Promise<R
   }
 }
 
+// After the preferred player, try distinct embed families before the dembed
+// duplicates (stream / watch / hub all resolve to the same Turnstile-gated
+// dembed edge, so they rarely add anything once one of them failed).
+const FALLBACK_ORDER: PlayerServer[] = ["cast", "plus", "casting", "player", "stream", "watch", "hub"];
+
+interface PlayerFailure {
+  server: PlayerServer;
+  error: string;
+}
+
+function formatPlayerFailures(channelId: number, failures: PlayerFailure[]): string {
+  if (failures.length === 0) return `All DaddyLive players failed for channel ${channelId}`;
+  const grouped = new Map<string, PlayerServer[]>();
+  for (const failure of failures) {
+    const key = failure.error.slice(0, 140) || "failed";
+    const players = grouped.get(key);
+    if (players) players.push(failure.server);
+    else grouped.set(key, [failure.server]);
+  }
+  const parts: string[] = [];
+  for (const [error, servers] of grouped) {
+    parts.push(`${servers.map((server) => `${playerLabel(server)} (${server})`).join(", ")}: ${error}`);
+  }
+  return `No DaddyLive player could start channel ${channelId}. ${parts.join("; ")}`.slice(0, 900);
+}
+
 async function handlePrimary(runtime: DaddyliveRuntime, locator: ChannelLocator): Promise<Response> {
   const { channelId, server: preferred } = locator;
   const tried = new Set<PlayerServer>();
-  let lastError: string | null = null;
+  const failures: PlayerFailure[] = [];
 
   const current = await peekFreshSession(runtime, channelId, preferred).catch(() => null);
   if (current) {
     tried.add(current.server);
     const response = await proxyWithSession(runtime, current, null);
     if (response.status < 400) return response;
-    lastError = await readErrorText(response);
+    failures.push({ server: current.server, error: await readErrorText(response) });
   }
 
-  for (const server of [preferred, ...PLAYER_IDS.filter((item) => item !== preferred)]) {
+  const ordered = [preferred, ...FALLBACK_ORDER.filter((item) => item !== preferred)];
+  for (const server of ordered) {
     if (tried.has(server)) continue;
     tried.add(server);
     let session: LiveSession;
     try {
       session = await forceResolveForServer(runtime, channelId, preferred, server);
     } catch (error) {
-      lastError = resolveErrorMessage(error, server);
+      failures.push({ server, error: resolveErrorMessage(error, server) });
       continue;
     }
     const response = await proxyWithSession(runtime, session, null);
     if (response.status < 400) return response;
-    lastError = await readErrorText(response);
+    failures.push({ server, error: await readErrorText(response) });
   }
 
-  return pluginTextResponse(lastError || `All stream players failed for channel ${channelId}`, 502);
+  return pluginTextResponse(formatPlayerFailures(channelId, failures), 502);
 }
 
 async function readErrorText(response: Response): Promise<string> {
   try {
-    return (await response.text()).slice(0, 400);
+    const text = (await response.text()).trim();
+    return text && response.status >= 400 ? text.slice(0, 240) : "";
   } catch {
     return "";
   }

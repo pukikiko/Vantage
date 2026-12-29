@@ -316,8 +316,20 @@ describe("DaddyLive decrypt layer", () => {
       meta: { family: "cdnlivetv", expiresAt: "1893456000" },
     });
 
+    const clapprUrl = `${origin}/live/clappr.m3u8?st=abc&e=1893456000`;
+    const clapprHtml = `<script>const CONFIG={"urls":["${clapprUrl}"],"channel":"C1","expires":1893456000};</script>`;
+    const clappr = await extractPlayableFromHtml(clapprHtml);
+    expect(clappr).toMatchObject({
+      playableUrl: clapprUrl,
+      mimeType: "application/x-mpegURL",
+      meta: { family: "clappr", expiresAt: "1893456000" },
+    });
+    expect(htmlMayContainPlayable(clapprHtml)).toBe(true);
+
     expect(htmlMayContainPlayable(tiestepHtml)).toBe(true);
     expect(htmlMayContainPlayable("<html><body>nothing</body></html>")).toBe(false);
+    // Generic obfuscated JS arrays must not stop the iframe chain early.
+    expect(htmlMayContainPlayable("<script>var _0x4a6f9b=[]; if (x) { var _a = []; }</script>")).toBe(false);
   });
 
   it("decrypts AES-CBC hub configs", async () => {
