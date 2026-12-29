@@ -2,6 +2,7 @@
 // loopback port so Durable Objects can make real HTTP requests to it from the
 // workerd test runtime (including regional relay behavior and range requests).
 import { createCipheriv } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { TEST_SOLVER_TOKEN, UPSTREAM_ORIGIN, UPSTREAM_PORT } from "./constants";
 
@@ -176,6 +177,42 @@ function sendMedia(req: IncomingMessage, res: ServerResponse, body: Buffer, cont
   res.writeHead(200, { ...baseHeaders, "content-length": String(body.byteLength) });
   if (req.method === "HEAD") res.end();
   else res.end(body);
+}
+
+function xmltvDate(ms: number): string {
+  const d = new Date(ms);
+  const pad = (value: number, size = 2) => String(value).padStart(size, "0");
+  return `${pad(d.getUTCFullYear(), 4)}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())} +0000`;
+}
+
+function epgGuideXml(): string {
+  const now = Date.now();
+  const hour = 60 * 60 * 1000;
+  const items = [
+    `<channel id="news"><display-name>News Source</display-name></channel>`,
+    `<channel id="sports"><display-name>Sports Source</display-name></channel>`,
+    `<channel id="newstwo"><display-name>News Two</display-name></channel>`,
+    `<channel id="radio"><display-name>Radio Live</display-name></channel>`,
+    `<channel id="unrelated"><display-name>Unrelated Channel</display-name></channel>`,
+    `<programme start="${xmltvDate(now - hour)}" stop="${xmltvDate(now + hour)}" channel="news"><title>Evening News</title><desc>Daily headlines</desc></programme>`,
+    `<programme start="${xmltvDate(now - 10 * hour)}" stop="${xmltvDate(now - 9 * hour)}" channel="news"><title>Old News</title></programme>`,
+    `<programme start="${xmltvDate(now + hour)}" stop="${xmltvDate(now + 2 * hour)}" channel="sports"><title>Live Match</title></programme>`,
+    `<programme start="${xmltvDate(now - hour)}" stop="${xmltvDate(now + hour)}" channel="newstwo"><title>Late News</title></programme>`,
+    `<programme start="${xmltvDate(now + 2 * hour)}" stop="${xmltvDate(now + 3 * hour)}" channel="radio"><title>Radio Show</title></programme>`,
+    `<programme start="${xmltvDate(now - hour)}" stop="${xmltvDate(now + hour)}" channel="unrelated"><title>Should Not Appear</title></programme>`,
+  ];
+  return `<?xml version="1.0" encoding="UTF-8"?><tv>${items.join("")}</tv>`;
+}
+
+function dlhdEpgXml(): string {
+  const now = Date.now();
+  const hour = 60 * 60 * 1000;
+  return `<?xml version="1.0" encoding="UTF-8"?><tv>
+    <channel id="alpha.source"><display-name>Alpha Sports HD</display-name></channel>
+    <channel id="beta.source"><display-name>Beta News</display-name></channel>
+    <programme start="${xmltvDate(now - hour)}" stop="${xmltvDate(now + hour)}" channel="alpha.source"><title>Alpha Live</title></programme>
+    <programme start="${xmltvDate(now + hour)}" stop="${xmltvDate(now + 2 * hour)}" channel="beta.source"><title>Beta Bulletin</title></programme>
+  </tv>`;
 }
 
 const PLAYLIST = `#EXTM3U
@@ -374,12 +411,41 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
     sendJson(res, 200, { status: "error", message: `Unknown command: ${cmd}` });
     return;
   }
+  requestLog.push({ method, url: req.url ?? path, path, headers: req.headers });
+
   if (path === "/logo.png") {
     send(res, 200, Buffer.from([0x89, 0x50, 0x4e, 0x47]), { "content-type": "image/png" });
     return;
   }
 
-  requestLog.push({ method, url: req.url ?? path, path, headers: req.headers });
+  // ---- EPG fixtures ----
+  if (path === "/epg/guide.xml") {
+    send(res, 200, epgGuideXml(), { "content-type": "application/xml" });
+    return;
+  }
+  if (path === "/epg/guide.xml.gz" || path === "/epg/dlhd.xml.gz") {
+    const xml = path === "/epg/guide.xml.gz" ? epgGuideXml() : dlhdEpgXml();
+    send(res, 200, gzipSync(Buffer.from(xml, "utf8")), { "content-type": "application/gzip" });
+    return;
+  }
+  if (path === "/epg/dlhd.xml") {
+    send(res, 200, dlhdEpgXml(), { "content-type": "application/xml" });
+    return;
+  }
+  if (path === "/epg/base.xml") {
+    const now = Date.now();
+    const hour = 60 * 60 * 1000;
+    send(
+      res,
+      200,
+      `<?xml version="1.0" encoding="UTF-8"?><tv>
+        <channel id="news.jp"><display-name>Completely Different</display-name></channel>
+        <programme start="${xmltvDate(now - hour)}" stop="${xmltvDate(now + hour)}" channel="news.jp"><title>Base Id Show</title></programme>
+      </tv>`,
+      { "content-type": "application/xml" },
+    );
+    return;
+  }
 
   // ---- Trace endpoint (for the Egress Lab) ----
   if (path === "/trace") {
@@ -793,6 +859,21 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
   // ---- Playlists ----
   if (path === "/playlist.m3u" || path === "/playlist-ua.m3u") {
     send(res, 200, PLAYLIST, { "content-type": "audio/x-mpegurl" });
+    return;
+  }
+  if (path === "/playlist-epg.m3u") {
+    send(res, 200, `#EXTM3U url-tvg="/epg/guide.xml"\n${PLAYLIST.split("\n").slice(1).join("\n")}`, {
+      "content-type": "audio/x-mpegurl",
+    });
+    return;
+  }
+  if (path === "/playlist-base-id.m3u") {
+    send(
+      res,
+      200,
+      `#EXTM3U\n#EXTINF:-1 tvg-id="news.jp@SD" group-title="News",News One\n${UPSTREAM_ORIGIN}/live/master.m3u8\n`,
+      { "content-type": "audio/x-mpegurl" },
+    );
     return;
   }
   if (path === "/flaky/playlist.m3u") {

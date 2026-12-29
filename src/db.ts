@@ -1,3 +1,4 @@
+import { parseStoredEpgUrls } from "./epg";
 import { toBase64Url } from "./http";
 import type { ParsedChannel } from "./m3u";
 import {
@@ -27,7 +28,8 @@ export const SCHEMA_STATEMENTS: string[] = [
     last_egress_region TEXT,
     last_egress_colo TEXT,
     plugin_id TEXT,
-    plugin_options TEXT
+    plugin_options TEXT,
+    epg_urls TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS channels (
     id TEXT PRIMARY KEY,
@@ -107,6 +109,9 @@ async function initSchema(db: D1Database): Promise<void> {
   if (!playlistColumnNames.has("plugin_options")) {
     await db.prepare("ALTER TABLE playlists ADD COLUMN plugin_options TEXT").run();
   }
+  if (!playlistColumnNames.has("epg_urls")) {
+    await db.prepare("ALTER TABLE playlists ADD COLUMN epg_urls TEXT").run();
+  }
 
   schemaReady.add(db);
 }
@@ -150,6 +155,7 @@ export interface PlaylistRow {
   last_egress_colo: string | null;
   plugin_id: string | null;
   plugin_options: string | null;
+  epg_urls: string | null;
 }
 
 export interface ChannelRow {
@@ -214,6 +220,7 @@ export function playlistToJson(row: PlaylistRow) {
     sourceUrl: pluginId ? null : row.source_url,
     pluginId,
     pluginOptions: pluginId ? pluginOptions : null,
+    epgUrls: parseStoredEpgUrls(row.epg_urls),
     region,
     fallbackRegions: parseStoredFallbacks(row.fallback_regions, region),
     userAgent: row.user_agent,
@@ -502,6 +509,9 @@ export interface CombinedChannelRow {
   playlist_name: string;
   playlist_feed_key: string;
   playlist_region: string;
+  playlist_plugin_id: string | null;
+  playlist_epg_urls: string | null;
+  playlist_source_url: string | null;
 }
 
 /** Every enabled channel across all playlists, ordered by playlist name then position. */
@@ -510,7 +520,8 @@ export async function listEnabledChannelsForAll(db: D1Database): Promise<Combine
     .prepare(
       `SELECT c.id, c.name, c.group_title, c.tvg_id, c.tvg_name, c.tvg_logo, c.region_override,
               p.id AS playlist_id, p.name AS playlist_name, p.feed_key AS playlist_feed_key,
-              p.region AS playlist_region
+              p.region AS playlist_region, p.plugin_id AS playlist_plugin_id,
+              p.epg_urls AS playlist_epg_urls, p.source_url AS playlist_source_url
        FROM channels c
        JOIN playlists p ON p.id = c.playlist_id
        WHERE c.enabled = 1
@@ -572,4 +583,30 @@ export async function rotateAllFeedKey(db: D1Database): Promise<string> {
     .bind(ALL_FEED_KEY_SETTING, generated)
     .run();
   return generated;
+}
+
+// ---------------------------------------------------------------------------
+// Generic settings helpers (used for EPG status entries, signed-secret, etc.)
+// ---------------------------------------------------------------------------
+
+export async function getSettingValue(db: D1Database, key: string): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = ?")
+    .bind(key)
+    .first<{ value: string }>();
+  return row?.value ?? null;
+}
+
+export async function setSettingValue(db: D1Database, key: string, value: string): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(key, value)
+    .run();
+}
+
+export async function deleteSettingValue(db: D1Database, key: string): Promise<void> {
+  await db.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
 }

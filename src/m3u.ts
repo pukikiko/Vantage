@@ -266,6 +266,8 @@ export interface BuildOutputOptions {
   feedKey: string;
   playlistRegion: RegionId;
   channels: OutputChannel[];
+  /** XMLTV guide URL advertised via `#EXTM3U url-tvg="..."`. */
+  epgUrl?: string | null;
   /** When set, every channel is forced through this region. */
   regionOverride?: RegionId | null;
 }
@@ -289,7 +291,9 @@ function appendChannelLines(
   const streamUrl = `${origin}/f/${encodeURIComponent(feedKey)}/s/${encodeURIComponent(channel.id)}?${params.toString()}`;
 
   const attrs: string[] = [];
-  if (channel.tvgId) attrs.push(`tvg-id="${cleanAttribute(channel.tvgId, 200)}"`);
+  // Always emit a tvg-id: channels without one use their stable Vantage id so
+  // the proxied XMLTV guide still has a valid id to match against.
+  attrs.push(`tvg-id="${cleanAttribute(channel.tvgId || channel.id, 200)}"`);
   attrs.push(`tvg-name="${cleanAttribute(channel.tvgName || channel.name, 300)}"`);
   if (channel.tvgLogo) attrs.push(`tvg-logo="${cleanAttribute(channel.tvgLogo, 1000)}"`);
   if (channel.groupTitle) attrs.push(`group-title="${cleanAttribute(channel.groupTitle, 160)}"`);
@@ -298,9 +302,14 @@ function appendChannelLines(
   lines.push(streamUrl);
 }
 
+function extM3uHeader(epgUrl: string | null | undefined): string {
+  if (!epgUrl) return "#EXTM3U";
+  return `#EXTM3U url-tvg="${cleanAttribute(epgUrl, 2000)}"`;
+}
+
 export function buildOutputM3U(options: BuildOutputOptions): string {
-  const { origin, feedKey, playlistRegion, channels, regionOverride } = options;
-  const lines: string[] = ["#EXTM3U"];
+  const { origin, feedKey, playlistRegion, channels, epgUrl, regionOverride } = options;
+  const lines: string[] = [extM3uHeader(epgUrl)];
   for (const channel of channels) {
     appendChannelLines(lines, origin, feedKey, playlistRegion, channel, regionOverride);
   }
@@ -318,14 +327,16 @@ export interface CombinedOutputChannel extends OutputChannel {
 export interface BuildCombinedOutputOptions {
   origin: string;
   channels: CombinedOutputChannel[];
+  /** XMLTV guide URL advertised via `#EXTM3U url-tvg="..."`. */
+  epgUrl?: string | null;
   /** When set, every channel across every playlist is forced through this region. */
   regionOverride?: RegionId | null;
 }
 
 /** One big M3U across every enabled channel of every ingested playlist. */
 export function buildCombinedOutputM3U(options: BuildCombinedOutputOptions): string {
-  const { origin, channels, regionOverride } = options;
-  const lines: string[] = ["#EXTM3U"];
+  const { origin, channels, epgUrl, regionOverride } = options;
+  const lines: string[] = [extM3uHeader(epgUrl)];
   for (const channel of channels) {
     appendChannelLines(lines, origin, channel.playlistFeedKey, channel.playlistRegion, channel, regionOverride);
   }

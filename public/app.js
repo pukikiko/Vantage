@@ -30,6 +30,9 @@
     outputRegion: "",
     refreshBusy: false,
     bulkBusy: false,
+    epg: null,
+    epgBusy: false,
+    allEpgBusy: false,
     presetBusy: null,
     modal: null,
     lastFocused: null,
@@ -371,6 +374,17 @@
     return state.allFeed ? `${window.location.origin}${state.allFeed.path}` : "";
   }
 
+  function epgUrlFor(playlist) {
+    if (!playlist) return "";
+    return `${window.location.origin}/f/${encodeURIComponent(playlist.feedKey)}/epg.xml`;
+  }
+
+  function allEpgUrl() {
+    if (!state.allFeed) return "";
+    const path = state.allFeed.epgPath || `/all/${encodeURIComponent(state.allFeed.feedKey)}.xml`;
+    return `${window.location.origin}${path}`;
+  }
+
   function allFeedSummaryText() {
     const af = state.allFeed;
     if (!af) return "";
@@ -384,8 +398,12 @@
   function updateAllFeedUI() {
     const urlEl = $("#allFeedUrl");
     const summary = $("#allFeedSummary");
+    const epgEl = $("#allEpgUrl");
+    const epgHint = $("#allEpgHint");
     if (urlEl) urlEl.textContent = allFeedUrl();
     if (summary) summary.textContent = allFeedSummaryText();
+    if (epgEl) epgEl.textContent = allEpgUrl();
+    if (epgHint) epgHint.textContent = allEpgHintHtml();
   }
 
   async function refreshAllFeedSummary() {
@@ -467,17 +485,21 @@
     state.channelsLoading = true;
     state.refreshBusy = false;
     state.bulkBusy = false;
+    state.epg = null;
+    state.epgBusy = false;
     renderSidebar();
     renderMain();
     try {
       const query = new URLSearchParams({ limit: String(PAGE_LIMIT), offset: "0" });
-      const [detail, page] = await Promise.all([
+      const [detail, page, epg] = await Promise.all([
         api(`/api/playlists/${encodeURIComponent(id)}`),
         api(`/api/playlists/${encodeURIComponent(id)}/channels?${query.toString()}`),
+        api(`/api/playlists/${encodeURIComponent(id)}/epg`).catch(() => null),
       ]);
       if (seq !== state.selectionSeq) return;
       state.playlist = detail.playlist;
       state.groups = detail.groups || [];
+      state.epg = epg;
       applyChannelPage(page, true);
       state.channelsLoading = false;
       renderSidebar();
@@ -668,6 +690,17 @@
     return options.join("");
   }
 
+  function allEpgHintHtml() {
+    const af = state.allFeed;
+    if (!af) return "";
+    const status = af.epg;
+    if (status) {
+      const failed = (status.sources || []).filter((source) => !source.ok).length;
+      return `Guide: ${fmtCount(status.matchedChannels)} of ${fmtCount(status.totalChannels)} channels with listings · ${fmtCount(status.programmes)} programmes · updated ${timeAgo(status.generatedAt)}${failed ? ` · ${failed} source${failed === 1 ? "" : "s"} failed` : ""}`;
+    }
+    return "XMLTV guide covering every enabled channel in the combined feed.";
+  }
+
   function renderAllFeedPanel() {
     if (!state.allFeed) return "";
     return `<section class="panel feed-panel all-feed-panel">
@@ -680,11 +713,37 @@
         <button type="button" class="btn btn-primary btn-sm" data-action="copy-all-feed">Copy</button>
         <button type="button" class="btn btn-secondary btn-sm" data-action="download-all-feed" title="Download combined M3U" aria-label="Download combined M3U">Download</button>
       </div>
+      <div class="url-row epg-row">
+        <code id="allEpgUrl">${esc(allEpgUrl())}</code>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="copy-all-epg">Copy guide</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="refresh-all-epg" ${state.allEpgBusy ? "disabled" : ""}>${state.allEpgBusy ? '<span class="spinner spinner-sm"></span> Building' : "Refresh guide"}</button>
+      </div>
+      <div class="panel-foot">
+        <span class="hint" id="allEpgHint">${esc(allEpgHintHtml())}</span>
+      </div>
       <div class="panel-foot">
         <span class="hint">One combined M3U with every enabled channel from all playlists.</span>
         <button type="button" class="link-btn" data-action="rotate-all-feed">Rotate key</button>
       </div>
     </section>`;
+  }
+
+  function epgHintHtml() {
+    const p = state.playlist;
+    if (!p) return "";
+    const epg = state.epg;
+    if (!epg) return "";
+    const sources = epg.sources || [];
+    if (!sources.length) {
+      return "No EPG source configured — add XMLTV URLs in Settings, or use a Japan/Korea/DaddyLive playlist for automatic sources.";
+    }
+    const status = epg.status;
+    if (status) {
+      const failed = (status.sources || []).filter((source) => !source.ok).length;
+      return `Guide: ${fmtCount(status.matchedChannels)} of ${fmtCount(status.totalChannels)} channels with listings · ${fmtCount(status.programmes)} programmes · updated ${timeAgo(status.generatedAt)}${failed ? ` · ${failed} source${failed === 1 ? "" : "s"} failed` : ""}`;
+    }
+    const noun = sources.length === 1 ? "source" : "sources";
+    return `Guide: ${sources.length} EPG ${noun} · not built yet. Refresh guide to check coverage.`;
   }
 
   function renderFeedCard(p) {
@@ -707,6 +766,14 @@
         <code id="feedUrl">${esc(outputUrl())}</code>
         <button type="button" class="btn btn-primary btn-sm" data-action="copy-output">Copy</button>
         <button type="button" class="btn btn-secondary btn-sm" data-action="download-output" title="Download M3U" aria-label="Download M3U">Download</button>
+      </div>
+      <div class="url-row epg-row">
+        <code id="epgUrl">${esc(epgUrlFor(p))}</code>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="copy-epg">Copy guide</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="refresh-epg" ${state.epgBusy ? "disabled" : ""}>${state.epgBusy ? '<span class="spinner spinner-sm"></span> Building' : "Refresh guide"}</button>
+      </div>
+      <div class="panel-foot">
+        <span id="epgHint" class="hint">${esc(epgHintHtml())}</span>
       </div>
       <div class="panel-foot">
         <span id="feedHint" class="hint">${feedHintHtml()}</span>
@@ -990,6 +1057,78 @@
     }
   }
 
+  async function refreshCurrentEpg() {
+    const p = state.playlist;
+    if (!p || state.epgBusy) return;
+    state.epgBusy = true;
+    const scrolled = window.scrollY;
+    renderMain();
+    window.scrollTo(0, scrolled);
+    try {
+      const result = await api(`/api/playlists/${encodeURIComponent(p.id)}/epg/refresh`, { method: "POST" });
+      if (!state.playlist || state.playlist.id !== p.id) return;
+      state.epgBusy = false;
+      state.epg = result;
+      const nextScroll = window.scrollY;
+      renderMain();
+      window.scrollTo(0, nextScroll);
+      const status = result.status;
+      toast(
+        `Guide built: ${fmtCount(status.matchedChannels)} of ${fmtCount(status.totalChannels)} channels with listings (${fmtCount(status.programmes)} programmes).`,
+        "success",
+      );
+      const failed = (status.sources || []).filter((source) => !source.ok);
+      if (failed.length) {
+        toast(`EPG source failed: ${failed[0].error || "upstream error"}`, "error");
+      }
+    } catch (error) {
+      if (error && error.status === 401) return;
+      if (state.playlist && state.playlist.id === p.id) {
+        state.epgBusy = false;
+        const nextScroll = window.scrollY;
+        renderMain();
+        window.scrollTo(0, nextScroll);
+      }
+      toast(error && error.message ? error.message : "Couldn't build the guide.", "error");
+    }
+  }
+
+  async function refreshAllEpg() {
+    if (!state.allFeed || state.allEpgBusy) return;
+    state.allEpgBusy = true;
+    const scrolled = window.scrollY;
+    renderMain();
+    window.scrollTo(0, scrolled);
+    try {
+      const result = await api("/api/all-feed/epg/refresh", { method: "POST" });
+      state.allEpgBusy = false;
+      state.allFeed = Object.assign({}, state.allFeed, {
+        epgPath: result.path,
+        epgGzipPath: result.gzipPath,
+        epg: result.status,
+      });
+      const nextScroll = window.scrollY;
+      renderMain();
+      window.scrollTo(0, nextScroll);
+      const status = result.status;
+      toast(
+        `Combined guide built: ${fmtCount(status.matchedChannels)} of ${fmtCount(status.totalChannels)} channels with listings (${fmtCount(status.programmes)} programmes).`,
+        "success",
+      );
+      const failed = (status.sources || []).filter((source) => !source.ok);
+      if (failed.length) {
+        toast(`EPG source failed: ${failed[0].error || "upstream error"}`, "error");
+      }
+    } catch (error) {
+      if (error && error.status === 401) return;
+      state.allEpgBusy = false;
+      const nextScroll = window.scrollY;
+      renderMain();
+      window.scrollTo(0, nextScroll);
+      toast(error && error.message ? error.message : "Couldn't build the combined guide.", "error");
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Modals: shell, focus handling
   // ---------------------------------------------------------------------------
@@ -1181,6 +1320,11 @@
         <select id="fRegion" class="input select">${regionOptionsHtml}</select>
         <p class="hint" id="regionHint">${esc(regionOf(initialRegion).description || "")}</p>
       </div>
+      <div class="field">
+        <label for="fEpgUrls">EPG sources <span class="opt">optional</span></label>
+        <textarea id="fEpgUrls" class="input textarea" rows="2" placeholder="Leave blank to auto-select for Japan, South Korea and DaddyLive, or read url-tvg from the M3U header" spellcheck="false">${esc(p && p.epgUrls ? p.epgUrls.join("\n") : "")}</textarea>
+        <p class="hint">One XMLTV URL per line. Leave blank for automatic sources; custom URLs override the automatic selection.</p>
+      </div>
       <details class="advanced" ${selectedFallbacks.size || (p && !isPluginPlaylist && (p.userAgent || p.referer)) ? "open" : ""}>
         <summary>Failover and headers</summary>
         <div class="advanced-body">
@@ -1332,6 +1476,17 @@
       const fallbackRegions = $$('input[type="checkbox"]:checked', fallbackGrid).map((cb) => cb.value);
       const pluginMode = editing ? isPluginPlaylist : sourceType === "plugin";
       const payload = { name: name || undefined, region, fallbackRegions };
+      const epgLines = ($("#fEpgUrls") ? $("#fEpgUrls").value : "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (epgLines.some((line) => !safeHttpUrl(line))) {
+        showError("Each EPG source must be a valid http:// or https:// URL.");
+        if ($("#fEpgUrls")) $("#fEpgUrls").focus();
+        return;
+      }
+      if (editing) payload.epgUrls = epgLines;
+      else if (epgLines.length) payload.epgUrls = epgLines;
 
       if (editing) {
         if (!name) {
@@ -2144,6 +2299,18 @@
         }
         case "copy-all-feed":
           if (state.allFeed) copyWithToast(allFeedUrl(), "M3U URL copied.");
+          break;
+        case "copy-epg":
+          if (state.playlist) copyWithToast(epgUrlFor(state.playlist), "Guide URL copied.");
+          break;
+        case "copy-all-epg":
+          if (state.allFeed) copyWithToast(allEpgUrl(), "Guide URL copied.");
+          break;
+        case "refresh-epg":
+          refreshCurrentEpg();
+          break;
+        case "refresh-all-epg":
+          refreshAllEpg();
           break;
         case "download-all-feed": {
           if (!state.allFeed) break;

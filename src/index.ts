@@ -39,6 +39,7 @@ import {
   getOrCreateAllFeedKey,
   getPlaylist,
   getPlaylistByFeedKey,
+  getSettingValue,
   insertParsedChannels,
   listAllChannels,
   listEnabledChannelsForAll,
@@ -51,10 +52,25 @@ import {
   playlistToJson,
   rotateAllFeedKey,
   setChannelsEnabled,
+  setSettingValue,
   type AllFeedStats,
   type ChannelInitialState,
   type ChannelRow,
+  type CombinedChannelRow,
+  type PlaylistRow,
 } from "./db";
+import {
+  buildEpgTasks,
+  computeEpgVersion,
+  extractM3uEpgUrls,
+  gzipText,
+  loadEpgGuide,
+  parseStoredEpgUrls,
+  sanitizeEpgUrls,
+  type EpgChannel,
+  type EpgSourceTask,
+  type EpgStats,
+} from "./epg";
 import {
   apiError,
   applyCors,
@@ -68,6 +84,7 @@ import {
   timingSafeEqualString,
   truncateUtf8,
 } from "./http";
+import { CORS_HEADERS } from "./http";
 import { renderLoginPage } from "./login";
 import {
   buildCombinedOutputM3U,
@@ -309,6 +326,11 @@ async function routeFeed(request: Request, env: Env, url: URL): Promise<Response
     return await handleFeedResourceRequest(request, env, safeDecode(match[1]!), safeDecode(match[2]!));
   }
 
+  match = /^\/f\/([^/]+)\/epg\.xml(\.gz)?$/.exec(path);
+  if (match) {
+    return await handleFeedEpgRequest(request, env, url, safeDecode(match[1]!), Boolean(match[2]));
+  }
+
   return textResponse("Not found", 404, { "x-robots-tag": "noindex" });
 }
 
@@ -339,6 +361,7 @@ async function handleFeedPlaylistRequest(
     origin: url.origin,
     feedKey,
     playlistRegion,
+    epgUrl: `${url.origin}${playlistEpgPaths(feedKey).path}`,
     channels: channels.map((channel) => ({
       id: channel.id,
       name: channel.name,
@@ -367,6 +390,201 @@ async function handleFeedPlaylistRequest(
   return new Response(method === "HEAD" ? null : body, { status: 200, headers });
 }
 
+interface ServeEpgOptions {
+  scopeKey: string;
+  channels: EpgChannel[];
+  tasks: EpgSourceTask[];
+  gzipSuffix: boolean;
+  force?: boolean;
+}
+
+/**
+ * Render a generated XMLTV guide with capability-keyed CORS headers and gzip
+ * support. Accepts `GET`, `HEAD` and `OPTIONS`.
+ */
+async function serveEpgGuide(request: Request, env: Env, options: ServeEpgOptions): Promise<Response> {
+  if (request.method === "OPTIONS") return preflightResponse();
+  const method = request.method === "HEAD" ? "HEAD" : request.method === "GET" ? "GET" : null;
+  if (!method) {
+    return textResponse("Method not allowed", 405, { Allow: "GET, HEAD, OPTIONS" }, true);
+  }
+
+  const version = computeEpgVersion(options.tasks, options.channels);
+  const rawGzip = options.gzipSuffix;
+  const needsBody = method !== "HEAD";
+  const wantXml = needsBody && !rawGzip;
+
+  let result: Awaited<ReturnType<typeof loadEpgGuide>>;
+  try {
+    result = await loadEpgGuide(env, options.scopeKey, version, options.channels, options.tasks, {
+      force: options.force,
+      wantXml,
+    });
+  } catch (error) {
+    console.error("EPG generation failed:", error);
+    return textResponse("Guide is temporarily unavailable", 502, {}, true);
+  }
+
+  if (!result.cacheHit) {
+    try {
+      await saveEpgStatus(env, options.scopeKey, { ...result.stats, version });
+    } catch (error) {
+      console.error("Failed to store EPG status:", error);
+    }
+  }
+
+  let body: BodyInit | null = null;
+  if (needsBody) {
+    if (rawGzip) {
+      body = result.gzip ?? (result.xml ? await gzipText(result.xml) : new Uint8Array());
+    } else {
+      body = result.xml ?? (result.gzip ? await decompressGzipBytes(result.gzip) : "");
+    }
+  }
+
+  const headers = new Headers({
+    "content-type": rawGzip ? "application/gzip" : "application/xml; charset=utf-8",
+    "cache-control": "private, max-age=300",
+    "vary": "Accept-Encoding",
+    "x-content-type-options": "nosniff",
+    "x-robots-tag": "noindex, nofollow",
+    "referrer-policy": "no-referrer",
+    "x-epg-cache": result.cacheHit ? "HIT" : "MISS",
+    "x-epg-channels": String(result.stats.totalChannels),
+    "x-epg-mapped": String(result.stats.mappedChannels),
+    "x-epg-matched": String(result.stats.matchedChannels),
+    "x-epg-programmes": String(result.stats.programmes),
+    "x-epg-generated-at": result.stats.generatedAt,
+    "x-epg-version": version,
+  });
+  if (rawGzip) {
+    headers.set("content-disposition", 'inline; filename="epg.xml.gz"');
+  }
+  applyCors(headers);
+  headers.set(
+    "access-control-expose-headers",
+    `${CORS_HEADERS["Access-Control-Expose-Headers"] ?? ""}, X-Epg-Cache, X-Epg-Channels, X-Epg-Mapped, X-Epg-Matched, X-Epg-Programmes, X-Epg-Generated-At`,
+  );
+
+  return new Response(body, { status: 200, headers });
+}
+
+async function handleFeedEpgRequest(
+  request: Request,
+  env: Env,
+  _url: URL,
+  feedKey: string,
+  gzipSuffix: boolean,
+): Promise<Response> {
+  const row = await getPlaylistByFeedKey(env.DB, feedKey);
+  if (!row) return textResponse("Not found", 404, { "x-robots-tag": "noindex" }, true);
+  const channelRows = (await listAllChannels(env.DB, row.id)).filter((channel) => channel.enabled !== 0);
+  const channels = rowsToEpgChannels(channelRows);
+  const tasks = playlistEpgTasks(row, channels);
+  return await serveEpgGuide(request, env, {
+    scopeKey: `playlist:${row.id}`,
+    channels,
+    tasks,
+    gzipSuffix,
+  });
+}
+
+async function handleAllEpgRequest(
+  request: Request,
+  env: Env,
+  allFeedKey: string,
+  gzipSuffix: boolean,
+): Promise<Response> {
+  const rows = await listEnabledChannelsForAll(env.DB);
+  const channels: EpgChannel[] = rows.map((row) => {
+    const tvgId = row.tvg_id?.trim();
+    return { epgId: tvgId || row.id, name: row.name, tvgName: row.tvg_name };
+  });
+  const tasks = allFeedEpgTasks(rows);
+  return await serveEpgGuide(request, env, {
+    scopeKey: "all",
+    channels,
+    tasks,
+    gzipSuffix,
+  });
+}
+
+async function decompressGzipBytes(bytes: Uint8Array): Promise<string> {
+  const stream = new Response(bytes).body!.pipeThrough(new DecompressionStream("gzip"));
+  return await new Response(stream).text();
+}
+
+async function getPlaylistEpgStatus(env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  const channelRows = (await listAllChannels(env.DB, row.id)).filter((channel) => channel.enabled !== 0);
+  const channels = rowsToEpgChannels(channelRows);
+  const tasks = playlistEpgTasks(row, channels);
+  const version = computeEpgVersion(tasks, channels);
+  const stored = await getStoredEpgStatus(env, `playlist:${playlistId}`);
+  const paths = playlistEpgPaths(row.feed_key);
+  return safeJson({
+    playlistId,
+    path: paths.path,
+    gzipPath: paths.gzipPath,
+    sources: tasks.map((task) => task.url),
+    version,
+    status: stored && stored.version === version ? stored : null,
+  });
+}
+
+async function refreshPlaylistEpg(env: Env, playlistId: string): Promise<Response> {
+  const row = await getPlaylist(env.DB, playlistId);
+  if (!row) return apiError(404, "Playlist not found");
+  const channelRows = (await listAllChannels(env.DB, row.id)).filter((channel) => channel.enabled !== 0);
+  const channels = rowsToEpgChannels(channelRows);
+  const tasks = playlistEpgTasks(row, channels);
+  const version = computeEpgVersion(tasks, channels);
+  const result = await loadEpgGuide(env, `playlist:${playlistId}`, version, channels, tasks, {
+    force: true,
+    wantXml: false,
+  });
+  const status: StoredEpgStatus = { ...result.stats, version };
+  await saveEpgStatus(env, `playlist:${playlistId}`, status);
+  const paths = playlistEpgPaths(row.feed_key);
+  return safeJson({
+    ok: true,
+    playlistId,
+    path: paths.path,
+    gzipPath: paths.gzipPath,
+    sources: tasks.map((task) => task.url),
+    version,
+    status,
+  });
+}
+
+async function refreshAllFeedEpg(env: Env): Promise<Response> {
+  const key = await getAllFeedKey(env.DB);
+  if (!key) return apiError(404, "All-playlists feed has not been created yet");
+  const rows = await listEnabledChannelsForAll(env.DB);
+  const channels: EpgChannel[] = rows.map((row) => {
+    const tvgId = row.tvg_id?.trim();
+    return { epgId: tvgId || row.id, name: row.name, tvgName: row.tvg_name };
+  });
+  const tasks = allFeedEpgTasks(rows);
+  const version = computeEpgVersion(tasks, channels);
+  const result = await loadEpgGuide(env, "all", version, channels, tasks, {
+    force: true,
+    wantXml: false,
+  });
+  const status: StoredEpgStatus = { ...result.stats, version };
+  await saveEpgStatus(env, "all", status);
+  const paths = allFeedEpgPaths(key);
+  return safeJson({
+    ok: true,
+    path: paths.path,
+    gzipPath: paths.gzipPath,
+    sources: tasks.map((task) => task.url),
+    version,
+    status,
+  });
+}
+
 /**
  * GET/HEAD /all/:allFeedKey.m3u[?region=...]
  * One combined M3U containing every enabled channel from every ingested
@@ -375,20 +593,24 @@ async function handleFeedPlaylistRequest(
  */
 async function routeAllFeed(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.method === "OPTIONS") return preflightResponse();
-  const method = request.method === "HEAD" ? "HEAD" : request.method === "GET" ? "GET" : null;
-  if (!method) return textResponse("Method not allowed", 405, { Allow: "GET, HEAD, OPTIONS" }, true);
-
   const notFound = () => textResponse("Not found", 404, { "x-robots-tag": "noindex" }, true);
 
-  let rawKey = url.pathname.slice("/all/".length);
-  if (rawKey.endsWith(".m3u")) rawKey = rawKey.slice(0, -4);
-  if (!rawKey || rawKey.includes("/")) return notFound();
-  const providedKey = safeDecode(rawKey);
+  const rawName = url.pathname.slice("/all/".length);
+  if (!rawName || rawName.includes("/")) return notFound();
+  const parsedName = stripEpgExtension(rawName.endsWith(".m3u") ? rawName.slice(0, -4) : rawName);
+  if (!parsedName.key) return notFound();
+  const providedKey = safeDecode(parsedName.key);
 
   const storedKey = await getAllFeedKey(env.DB);
   if (!storedKey || !looksLikeFeedKey(providedKey) || !timingSafeEqualString(providedKey, storedKey)) {
     return notFound();
   }
+  if (parsedName.isXml) {
+    return await handleAllEpgRequest(request, env, storedKey, parsedName.gzip);
+  }
+
+  const method = request.method === "HEAD" ? "HEAD" : request.method === "GET" ? "GET" : null;
+  if (!method) return textResponse("Method not allowed", 405, { Allow: "GET, HEAD, OPTIONS" }, true);
 
   const regionParam = url.searchParams.get("region");
   if (regionParam !== null && !isRegionId(regionParam)) {
@@ -399,6 +621,7 @@ async function routeAllFeed(request: Request, env: Env, url: URL): Promise<Respo
   const rows = await listEnabledChannelsForAll(env.DB);
   const body = buildCombinedOutputM3U({
     origin: url.origin,
+    epgUrl: `${url.origin}${allFeedEpgPaths(storedKey).path}`,
     channels: rows.map((row) => ({
       id: row.id,
       name: row.name,
@@ -429,9 +652,12 @@ async function routeAllFeed(request: Request, env: Env, url: URL): Promise<Respo
 }
 
 function allFeedSummary(key: string, stats: AllFeedStats) {
+  const epg = allFeedEpgPaths(key);
   return {
     feedKey: key,
     path: `/all/${encodeURIComponent(key)}.m3u`,
+    epgPath: epg.path,
+    epgGzipPath: epg.gzipPath,
     enabledChannels: stats.enabledChannels,
     totalChannels: stats.totalChannels,
     playlists: stats.playlists,
@@ -544,6 +770,122 @@ interface LoadedPlaylist {
   channels: ParsedChannel[];
   skipped: number;
   egress: EgressSummary | null;
+  /** EPG URLs discovered from an M3U `url-tvg` header, already URL-safety filtered. */
+  epgUrls: string[];
+}
+
+// ---------------------------------------------------------------------------
+// EPG helpers
+// ---------------------------------------------------------------------------
+
+const EPG_STATUS_PREFIX = "epg:status:";
+
+function rowsToEpgChannels(rows: Array<Pick<ChannelRow, "id" | "name" | "tvg_id" | "tvg_name">>): EpgChannel[] {
+  return rows.map((row) => {
+    const tvgId = row.tvg_id?.trim();
+    return {
+      epgId: tvgId || row.id,
+      name: row.name,
+      tvgName: row.tvg_name,
+    };
+  });
+}
+
+function playlistEpgTasks(
+  row: Pick<PlaylistRow, "plugin_id" | "source_url" | "epg_urls">,
+  channels: EpgChannel[],
+): EpgSourceTask[] {
+  return buildEpgTasks([
+    {
+      config: {
+        pluginId: row.plugin_id,
+        sourceUrl: row.source_url,
+        epgUrls: parseStoredEpgUrls(row.epg_urls),
+      },
+      channels,
+    },
+  ]);
+}
+
+function allFeedEpgTasks(rows: CombinedChannelRow[]): EpgSourceTask[] {
+  const groups = new Map<
+    string,
+    { config: { pluginId: string | null; sourceUrl: string | null; epgUrls: string[] }; channels: EpgChannel[] }
+  >();
+  for (const row of rows) {
+    let group = groups.get(row.playlist_id);
+    if (!group) {
+      group = {
+        config: {
+          pluginId: row.playlist_plugin_id,
+          sourceUrl: row.playlist_source_url,
+          epgUrls: parseStoredEpgUrls(row.playlist_epg_urls),
+        },
+        channels: [],
+      };
+      groups.set(row.playlist_id, group);
+    }
+    const tvgId = row.tvg_id?.trim();
+    group.channels.push({
+      epgId: tvgId || row.id,
+      name: row.name,
+      tvgName: row.tvg_name,
+    });
+  }
+  return buildEpgTasks([...groups.values()]);
+}
+
+function filterSafeEpgUrls(urls: string[], allowPrivate: boolean): string[] {
+  const out: string[] = [];
+  for (const raw of urls) {
+    const check = checkHttpUrl(raw, allowPrivate);
+    if (!check.ok || !check.url) continue;
+    out.push(check.url.toString());
+    if (out.length >= 8) break;
+  }
+  return [...new Set(out)];
+}
+
+function parseEpgUrlsField(value: unknown, allowPrivate: boolean): string[] {
+  const sanitized = sanitizeEpgUrls(value, allowPrivate);
+  if (!sanitized.ok) throw new ApiProblem(400, sanitized.error);
+  return sanitized.urls;
+}
+
+interface StoredEpgStatus extends EpgStats {
+  version: string;
+}
+
+async function getStoredEpgStatus(env: Env, scopeKey: string): Promise<StoredEpgStatus | null> {
+  const raw = await getSettingValue(env.DB, `${EPG_STATUS_PREFIX}${scopeKey}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as StoredEpgStatus;
+  } catch {
+    return null;
+  }
+}
+
+async function saveEpgStatus(env: Env, scopeKey: string, status: StoredEpgStatus): Promise<void> {
+  await setSettingValue(env.DB, `${EPG_STATUS_PREFIX}${scopeKey}`, JSON.stringify(status));
+}
+
+function playlistEpgPaths(feedKey: string) {
+  const encoded = encodeURIComponent(feedKey);
+  return { path: `/f/${encoded}/epg.xml`, gzipPath: `/f/${encoded}/epg.xml.gz` };
+}
+
+function allFeedEpgPaths(allFeedKey: string) {
+  const encoded = encodeURIComponent(allFeedKey);
+  return { path: `/all/${encoded}.xml`, gzipPath: `/all/${encoded}.xml.gz` };
+}
+
+function stripEpgExtension(rawKey: string): { key: string; gzip: boolean; isXml: boolean } {
+  if (rawKey.endsWith(".xml.gz")) return { key: rawKey.slice(0, -7), gzip: true, isXml: true };
+  if (rawKey.endsWith(".xml")) return { key: rawKey.slice(0, -4), gzip: false, isXml: true };
+  return { key: rawKey, gzip: false, isXml: false };
 }
 
 function validateParsedChannels(parsed: { channels: ParsedChannel[]; skipped: number }, text: string): void {
@@ -626,6 +968,10 @@ async function loadFromUrl(
           durationMs: result.meta.durationMs,
           attempts,
         },
+        epgUrls: filterSafeEpgUrls(
+          extractM3uEpgUrls(text, result.meta.upstreamUrl || url),
+          allowPrivate,
+        ),
       };
     } catch (error) {
       if (error instanceof ApiProblem) throw error;
@@ -756,6 +1102,7 @@ async function loadFromPlugin(
     channels: normalized.channels,
     skipped: (result.skipped ?? 0) + normalized.skipped,
     egress,
+    epgUrls: [],
   };
 }
 
@@ -766,9 +1113,15 @@ function loadFromText(env: Env, content: string): LoadedPlaylist {
   if (looksLikeHtml(content)) {
     throw new ApiProblem(422, "The pasted content is HTML, not an M3U playlist");
   }
-  const parsed = parseM3U(content, { baseUrl: null, allowPrivateHosts: env.ALLOW_PRIVATE_HOSTS === "true" });
+  const allowPrivate = env.ALLOW_PRIVATE_HOSTS === "true";
+  const parsed = parseM3U(content, { baseUrl: null, allowPrivateHosts: allowPrivate });
   validateParsedChannels(parsed, content);
-  return { channels: parsed.channels, skipped: parsed.skipped, egress: null };
+  return {
+    channels: parsed.channels,
+    skipped: parsed.skipped,
+    egress: null,
+    epgUrls: filterSafeEpgUrls(extractM3uEpgUrls(content, null), allowPrivate),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -819,14 +1172,34 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (path === "/api/all-feed") {
     if (method !== "GET") return apiError(405, "Method not allowed");
     const key = await getOrCreateAllFeedKey(env.DB);
-    return safeJson(allFeedSummary(key, await getAllFeedStats(env.DB)));
+    const epg = await getStoredEpgStatus(env, "all");
+    return safeJson({ ...allFeedSummary(key, await getAllFeedStats(env.DB)), epg });
   }
 
   // /api/all-feed/rotate — replace the combined-feed key
   if (path === "/api/all-feed/rotate") {
     if (method !== "POST") return apiError(405, "Method not allowed");
     const key = await rotateAllFeedKey(env.DB);
-    return safeJson({ ...allFeedSummary(key, await getAllFeedStats(env.DB)), rotated: true });
+    const epg = await getStoredEpgStatus(env, "all");
+    return safeJson({ ...allFeedSummary(key, await getAllFeedStats(env.DB)), epg, rotated: true });
+  }
+
+  // /api/all-feed/epg/refresh — rebuild the combined XMLTV guide
+  if (path === "/api/all-feed/epg/refresh") {
+    if (method !== "POST") return apiError(405, "Method not allowed");
+    return await refreshAllFeedEpg(env);
+  }
+
+  // /api/all-feed/epg — stored combined guide status
+  if (path === "/api/all-feed/epg") {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    const key = await getOrCreateAllFeedKey(env.DB);
+    const paths = allFeedEpgPaths(key);
+    return safeJson({
+      path: paths.path,
+      gzipPath: paths.gzipPath,
+      status: await getStoredEpgStatus(env, "all"),
+    });
   }
 
   // GET /api/regions/probe?region=jp
@@ -873,6 +1246,20 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (match) {
     if (method !== "POST") return apiError(405, "Method not allowed");
     return await rotateFeedKey(env, safeDecode(match[1]!));
+  }
+
+  // /api/playlists/:id/epg — stored XMLTV guide status + source URLs
+  match = /^\/api\/playlists\/([^/]+)\/epg$/.exec(path);
+  if (match) {
+    if (method !== "GET") return apiError(405, "Method not allowed");
+    return await getPlaylistEpgStatus(env, safeDecode(match[1]!));
+  }
+
+  // /api/playlists/:id/epg/refresh — rebuild the playlist XMLTV guide
+  match = /^\/api\/playlists\/([^/]+)\/epg\/refresh$/.exec(path);
+  if (match) {
+    if (method !== "POST") return apiError(405, "Method not allowed");
+    return await refreshPlaylistEpg(env, safeDecode(match[1]!));
   }
 
   // /api/playlists/:id/channels
@@ -945,6 +1332,8 @@ async function createPlaylist(request: Request, env: Env): Promise<Response> {
   const explicitName = parseNameField(body.name, { required: false });
   const userAgent = parseUserAgentField(body.userAgent);
   const referer = parseRefererField(body.referer);
+  const allowPrivate = env.ALLOW_PRIVATE_HOSTS === "true";
+  const explicitEpgUrls = body.epgUrls !== undefined ? parseEpgUrlsField(body.epgUrls, allowPrivate) : null;
 
   let plugin: VantagePlugin | null = null;
   let pluginOptions: Record<string, string> = {};
@@ -986,12 +1375,13 @@ async function createPlaylist(request: Request, env: Env): Promise<Response> {
   const id = newId("p");
   const feedKey = newFeedKey();
   const now = nowIso();
+  const effectiveEpgUrls = explicitEpgUrls ?? loaded.epgUrls;
   await env.DB.prepare(
     `INSERT INTO playlists
       (id, name, feed_key, source_type, source_url, source_text, region, fallback_regions, user_agent, referer,
        channel_count, created_at, updated_at, last_refreshed_at, last_error, last_egress_region, last_egress_colo,
-       plugin_id, plugin_options)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+       plugin_id, plugin_options, epg_urls)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
   )
     .bind(
       id,
@@ -1012,6 +1402,7 @@ async function createPlaylist(request: Request, env: Env): Promise<Response> {
       loaded.egress?.colo || null,
       plugin ? plugin.meta.id : null,
       plugin ? JSON.stringify(pluginOptions) : null,
+      effectiveEpgUrls.length ? JSON.stringify(effectiveEpgUrls) : null,
     )
     .run();
 
@@ -1157,6 +1548,13 @@ async function updatePlaylist(request: Request, env: Env, playlistId: string): P
     changed = true;
   }
 
+  let epgUrls = parseStoredEpgUrls(row.epg_urls);
+  if (body.epgUrls !== undefined) {
+    epgUrls = parseEpgUrlsField(body.epgUrls, env.ALLOW_PRIVATE_HOSTS === "true");
+    changed = true;
+  }
+  const epgChanged = JSON.stringify(epgUrls) !== JSON.stringify(parseStoredEpgUrls(row.epg_urls));
+
   if (!changed) throw new ApiProblem(400, "No changes provided");
 
   const routingChanged =
@@ -1164,13 +1562,27 @@ async function updatePlaylist(request: Request, env: Env, playlistId: string): P
   const doneAt = nowIso();
   await env.DB.prepare(
     `UPDATE playlists
-     SET name = ?, region = ?, fallback_regions = ?, user_agent = ?, referer = ?, updated_at = ?,
+     SET name = ?, region = ?, fallback_regions = ?, user_agent = ?, referer = ?, epg_urls = ?, updated_at = ?,
          last_egress_region = CASE WHEN ? THEN NULL ELSE last_egress_region END,
          last_egress_colo = CASE WHEN ? THEN NULL ELSE last_egress_colo END
      WHERE id = ?`,
   )
-    .bind(name, region, JSON.stringify(fallbacks), userAgent, referer, doneAt, routingChanged ? 1 : 0, routingChanged ? 1 : 0, playlistId)
+    .bind(
+      name,
+      region,
+      JSON.stringify(fallbacks),
+      userAgent,
+      referer,
+      epgUrls.length ? JSON.stringify(epgUrls) : null,
+      doneAt,
+      routingChanged ? 1 : 0,
+      routingChanged ? 1 : 0,
+      playlistId,
+    )
     .run();
+  if (epgChanged) {
+    await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(`epg:status:playlist:${playlistId}`).run();
+  }
 
   const updated = await getPlaylist(env.DB, playlistId);
   return safeJson({ playlist: playlistToJson(updated!) });
@@ -1262,13 +1674,23 @@ async function refreshPlaylist(env: Env, playlistId: string): Promise<Response> 
     throw error;
   }
 
+  const existingEpgUrls = parseStoredEpgUrls(row.epg_urls);
+  const nextEpgUrls = existingEpgUrls.length ? existingEpgUrls : loaded.epgUrls;
   await env.DB.prepare(
     `UPDATE playlists
      SET channel_count = ?, last_refreshed_at = ?, updated_at = ?, last_error = NULL,
-         last_egress_region = ?, last_egress_colo = ?
+         last_egress_region = ?, last_egress_colo = ?, epg_urls = ?
      WHERE id = ?`,
   )
-    .bind(imported, now, now, loaded.egress?.region ?? null, loaded.egress?.colo || null, playlistId)
+    .bind(
+      imported,
+      now,
+      now,
+      loaded.egress?.region ?? null,
+      loaded.egress?.colo || null,
+      nextEpgUrls.length ? JSON.stringify(nextEpgUrls) : null,
+      playlistId,
+    )
     .run();
 
   const updated = await getPlaylist(env.DB, playlistId);

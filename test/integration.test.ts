@@ -7,6 +7,7 @@ import { toBase64Url } from "../src/http";
 import { resetDaddyliveSessionCache } from "../src/plugins/daddylive/session";
 import { resetSolverCache } from "../src/plugins/daddylive/solver";
 import { resetDaddyliveTokenCache } from "../src/plugins/daddylive/tokens";
+import { resetEpgCache } from "../src/epg";
 import { TEST_PASSWORD, TEST_SOLVER_TOKEN, UPSTREAM_ORIGIN } from "./constants";
 
 const testEnv = env as unknown as Env;
@@ -122,6 +123,7 @@ beforeEach(async () => {
   ]);
   resetDaddyliveSessionCache();
   resetDaddyliveTokenCache();
+  resetEpgCache();
   await resetUpstream();
   cookie = await loginAsAdmin();
 });
@@ -324,7 +326,7 @@ describe("player feed + relay security", () => {
     expect(feed.headers.get("cache-control")).toBe("no-store");
     expect(feed.headers.get("content-type")).toContain("mpegurl");
     const body = await feed.text();
-    expect(body.startsWith("#EXTM3U\n")).toBe(true);
+    expect(body.split("\n")[0]).toBe(`#EXTM3U url-tvg="${ORIGIN}/f/${feedKey}/epg.xml"`);
     expect(body).toContain("News One");
     expect(body).toContain(`https://vantage.test/f/${feedKey}/s/`);
     expect(body).toContain("?region=jp");
@@ -801,7 +803,7 @@ describe("combined all-playlists feed + channel enable/disable", () => {
     expect(allFeed.headers.get("cache-control")).toBe("no-store");
     expect(allFeed.headers.get("x-channel-count")).toBe("8");
     const body = await allFeed.text();
-    expect(body.startsWith("#EXTM3U\n")).toBe(true);
+    expect(body.split("\n")[0]).toBe(`#EXTM3U url-tvg="${ORIGIN}/all/${summary.data.feedKey}.xml"`);
     const displayNames = body
       .split("\n")
       .filter((line) => line.startsWith("#EXTINF"))
@@ -1006,6 +1008,331 @@ describe("combined all-playlists feed + channel enable/disable", () => {
     expect(feedBody).not.toContain(`/s/${radio.id}?`);
     // Existing stream URL for a still-enabled channel keeps working after refresh.
     expect((await fetchFeed(`/f/${p.feedKey}/s/${sports.id}?region=jp`)).status).toBe(200);
+  });
+});
+
+describe("EPG proxy", () => {
+  async function createEpgPlaylist(extra: Record<string, unknown> = {}): Promise<ApiResult> {
+    return await apiJson("/api/playlists", {
+      method: "POST",
+      body: JSON.stringify({
+        url: `${UPSTREAM_ORIGIN}/playlist.m3u`,
+        region: "jp",
+        name: "EPG Test",
+        epgUrls: [`${UPSTREAM_ORIGIN}/epg/guide.xml.gz`],
+        ...extra,
+      }),
+    });
+  }
+
+  async function gunzipText(response: Response): Promise<string> {
+    const stream = response.body!.pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).text();
+  }
+
+  it("serves a filtered, rewritten XMLTV guide with caching, gzip and disabled-channel handling", async () => {
+    const created = await createEpgPlaylist();
+    expect(created.res.status).toBe(201);
+    const playlist = created.data.playlist;
+    expect(playlist.epgUrls).toEqual([`${UPSTREAM_ORIGIN}/epg/guide.xml.gz`]);
+    const { feedKey, id } = playlist;
+    const channels = (await getChannels(id)).data.items as any[];
+    const byName = (name: string) => channels.find((channel) => channel.name === name);
+    const news = byName("News One");
+    const sports = byName("Sports Center");
+    const newsTwo = byName("News Two");
+    const radio = byName("Radio Live");
+    const noExt = byName("No Ext Live");
+
+    // The M3U advertises the capability-keyed XMLTV guide.
+    const m3u = await (await fetchFeed(`/f/${feedKey}/playlist.m3u`)).text();
+    expect(m3u.split("\n")[0]).toBe(`#EXTM3U url-tvg="${ORIGIN}/f/${feedKey}/epg.xml"`);
+    // Channels without a source tvg-id get their stable Vantage id as tvg-id.
+    expect(m3u).toContain(`tvg-id="${newsTwo.id}"`);
+    expect(m3u).toContain(`tvg-id="${noExt.id}"`);
+
+    // Guide works without the admin cookie.
+    const guideRes = await fetchFeed(`/f/${feedKey}/epg.xml`);
+    expect(guideRes.status).toBe(200);
+    expect(guideRes.headers.get("content-type")).toContain("application/xml");
+    expect(guideRes.headers.get("cache-control")).toContain("private");
+    expect(guideRes.headers.get("access-control-allow-origin")).toBe("*");
+    expect(guideRes.headers.get("x-epg-cache")).toBe("MISS");
+    expect(guideRes.headers.get("x-epg-channels")).toBe("6");
+    expect(guideRes.headers.get("x-epg-matched")).toBe("4");
+    expect(guideRes.headers.get("x-epg-programmes")).toBe("4");
+    const xml = await guideRes.text();
+    expect(xml).toContain(`<tv generator-info-name="Vantage IPTV Proxy"`);
+    // Every enabled channel appears, even channels without listings.
+    for (const channel of channels) {
+      expect(xml).toContain(`<channel id="${channel.tvgId || channel.id}">`);
+    }
+    expect(xml).toContain("<display-name>News One</display-name>");
+    expect(xml).toContain('<programme start="');
+    expect(xml).toContain('<title>Evening News</title>');
+    expect(xml).toContain('channel="news"');
+    expect(xml).toContain('<title>Live Match</title>');
+    expect(xml).toContain('channel="sports"');
+    expect(xml).toContain('<title>Late News</title>');
+    expect(xml).toContain(`channel="${newsTwo.id}"`);
+    expect(xml).toContain('<title>Radio Show</title>');
+    expect(xml).toContain(`channel="${radio.id}"`);
+    // Old programmes outside the guide window and unrelated source channels are dropped.
+    expect(xml).not.toContain("Old News");
+    expect(xml).not.toContain("Should Not Appear");
+    expect(xml).not.toContain('id="unrelated"');
+    expect(xml).toContain(`<channel id="${sports.tvgId}">`);
+    expect(xml).toContain(`<channel id="${news.tvgId}">`);
+
+    // Second request is served from the guide cache and does not refetch upstream.
+    const cached = await fetchFeed(`/f/${feedKey}/epg.xml`);
+    expect(cached.headers.get("x-epg-cache")).toBe("HIT");
+    expect(await cached.text()).toBe(xml);
+    expect(await upstreamLog("/epg/guide.xml.gz")).toHaveLength(1);
+
+    // Raw gzip guide route and Accept-Encoding negotiation.
+    const gzRes = await fetchFeed(`/f/${feedKey}/epg.xml.gz`);
+    expect(gzRes.status).toBe(200);
+    expect(gzRes.headers.get("content-type")).toBe("application/gzip");
+    expect(gzRes.headers.get("content-encoding")).toBeNull();
+    const gzBytes = new Uint8Array(await gzRes.arrayBuffer());
+    expect(gzBytes[0]).toBe(0x1f);
+    expect(gzBytes[1]).toBe(0x8b);
+    expect(await gunzipText(new Response(gzBytes))).toBe(xml);
+
+    // `.xml` always returns an uncompressed XML body (the edge may compress it
+    // for clients that accept gzip); `.xml.gz` is the explicit compressed form.
+    const withAccept = await fetchFeed(`/f/${feedKey}/epg.xml`, { headers: { "accept-encoding": "gzip" } });
+    expect(withAccept.status).toBe(200);
+    expect(withAccept.headers.get("vary")).toBe("Accept-Encoding");
+    expect(await withAccept.text()).toBe(xml);
+
+    const head = await fetchFeed(`/f/${feedKey}/epg.xml`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("x-epg-channels")).toBe("6");
+    expect(await head.text()).toBe("");
+
+    const preflight = await workerFetch(`/f/${feedKey}/epg.xml`, { method: "OPTIONS" });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+
+    // Invalid keys are 404, wrong methods 405.
+    expect((await fetchFeed(`/f/fk_${"A".repeat(43)}/epg.xml`)).status).toBe(404);
+    expect((await fetchFeed(`/f/${feedKey}/epg.xml`, { method: "POST" })).status).toBe(405);
+
+    // Disabling a channel updates the guide (channel entry and programmes removed).
+    const disabled = await apiJson(`/api/channels/${news.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disabled.res.status).toBe(200);
+    const afterDisable = await fetchFeed(`/f/${feedKey}/epg.xml`);
+    expect(afterDisable.headers.get("x-epg-cache")).toBe("MISS");
+    expect(afterDisable.headers.get("x-epg-channels")).toBe("5");
+    const afterXml = await afterDisable.text();
+    expect(afterXml).not.toContain('<channel id="news">');
+    expect(afterXml).not.toContain("Evening News");
+    expect(afterXml).not.toContain('channel="news"');
+    expect(afterXml).toContain("Late News");
+    expect(await upstreamLog("/epg/guide.xml.gz")).toHaveLength(2);
+  });
+
+  it("validates EPG settings, discovers url-tvg from M3U headers and exposes status + refresh APIs", async () => {
+    // Invalid EPG source settings are rejected at creation.
+    const notArray = await createEpgPlaylist({ epgUrls: "https://example.com/epg.xml" });
+    expect(notArray.res.status).toBe(400);
+    expect(notArray.data.error).toContain("epgUrls");
+    const badProtocol = await createEpgPlaylist({ epgUrls: ["ftp://example.com/epg.xml"] });
+    expect(badProtocol.res.status).toBe(400);
+    expect(badProtocol.data.error).toContain("Invalid EPG source URL");
+    const tooMany = await createEpgPlaylist({
+      epgUrls: Array.from({ length: 9 }, (_, i) => `https://example.com/epg-${i}.xml`),
+    });
+    expect(tooMany.res.status).toBe(400);
+    expect(tooMany.data.error).toContain("at most 8");
+
+    // A custom playlist without EPG sources still serves an empty guide.
+    const plain = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist.m3u`, "jp", { name: "No Guide Yet" });
+    expect(plain.res.status).toBe(201);
+    const plainId = plain.data.playlist.id as string;
+    expect(plain.data.playlist.epgUrls).toEqual([]);
+    expect((await apiJson(`/api/playlists/${plainId}/epg`, {}, false)).res.status).toBe(401);
+    expect((await apiJson(`/api/playlists/${plainId}/epg/refresh`, { method: "POST" }, false)).res.status).toBe(401);
+
+    const statusBefore = await apiJson(`/api/playlists/${plainId}/epg`);
+    expect(statusBefore.res.status).toBe(200);
+    expect(statusBefore.data).toMatchObject({
+      playlistId: plainId,
+      path: `/f/${plain.data.playlist.feedKey}/epg.xml`,
+      gzipPath: `/f/${plain.data.playlist.feedKey}/epg.xml.gz`,
+      sources: [],
+      status: null,
+    });
+
+    const emptyRefresh = await apiJson(`/api/playlists/${plainId}/epg/refresh`, { method: "POST" });
+    expect(emptyRefresh.res.status).toBe(200);
+    expect(emptyRefresh.data.ok).toBe(true);
+    expect(emptyRefresh.data.status).toMatchObject({
+      totalChannels: 6,
+      mappedChannels: 0,
+      matchedChannels: 0,
+      programmes: 0,
+      sources: [],
+    });
+    const statusAfter = await apiJson(`/api/playlists/${plainId}/epg`);
+    expect(statusAfter.data.status).toMatchObject({ totalChannels: 6, programmes: 0 });
+    const emptyGuide = await fetchFeed(`/f/${plain.data.playlist.feedKey}/epg.xml`);
+    expect(emptyGuide.status).toBe(200);
+    expect(await emptyGuide.text()).not.toContain("<programme ");
+
+    // PATCH sets EPG sources (and clears the old status until refreshed).
+    const sourceUrl = `${UPSTREAM_ORIGIN}/epg/guide.xml`;
+    const patched = await apiJson(`/api/playlists/${plainId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ epgUrls: [sourceUrl, `${sourceUrl}?ignored=1`, sourceUrl] }),
+    });
+    expect(patched.res.status).toBe(200);
+    expect(patched.data.playlist.epgUrls).toEqual([sourceUrl, `${sourceUrl}?ignored=1`]);
+    const statusPatched = await apiJson(`/api/playlists/${plainId}/epg`);
+    expect(statusPatched.data.sources).toEqual([sourceUrl, `${sourceUrl}?ignored=1`]);
+    expect(statusPatched.data.status).toBeNull();
+
+    const refreshed = await apiJson(`/api/playlists/${plainId}/epg/refresh`, { method: "POST" });
+    expect(refreshed.res.status).toBe(200);
+    expect(refreshed.data.status).toMatchObject({
+      totalChannels: 6,
+      mappedChannels: 4,
+      matchedChannels: 4,
+      programmes: 4,
+    });
+    expect(refreshed.data.status.sources[0]).toMatchObject({
+      url: sourceUrl,
+      ok: true,
+      channels: 5,
+      matchedChannels: 4,
+      programmes: 4,
+    });
+    const statusNow = await apiJson(`/api/playlists/${plainId}/epg`);
+    expect(statusNow.data.status).toMatchObject({ version: refreshed.data.version, matchedChannels: 4 });
+
+    // PATCH can clear custom sources, returning to auto selection.
+    const cleared = await apiJson(`/api/playlists/${plainId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ epgUrls: [] }),
+    });
+    expect(cleared.res.status).toBe(200);
+    expect(cleared.data.playlist.epgUrls).toEqual([]);
+
+    // M3U header `url-tvg` is discovered and stored as the playlist's EPG source.
+    const discovered = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist-epg.m3u`, "jp", { name: "Header EPG" });
+    expect(discovered.res.status).toBe(201);
+    expect(discovered.data.playlist.epgUrls).toEqual([`${UPSTREAM_ORIGIN}/epg/guide.xml`]);
+    const discoveredGuide = await fetchFeed(`/f/${discovered.data.playlist.feedKey}/epg.xml`);
+    expect(discoveredGuide.status).toBe(200);
+    expect(await discoveredGuide.text()).toContain("Evening News");
+
+    // Pasted M3U content also discovers url-tvg.
+    const text = await createTextPlaylist(
+      `#EXTM3U url-tvg="${UPSTREAM_ORIGIN}/epg/guide.xml"\n#EXTINF:-1 tvg-id="news",News One\n${UPSTREAM_ORIGIN}/live/master.m3u8\n`,
+      "jp",
+      { name: "Text EPG" },
+    );
+    expect(text.res.status).toBe(201);
+    expect(text.data.playlist.epgUrls).toEqual([`${UPSTREAM_ORIGIN}/epg/guide.xml`]);
+
+    // Base tvg-id (before `@feed`) matches source channels.
+    const baseId = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/playlist-base-id.m3u`, "jp", {
+      name: "Base Id",
+      epgUrls: [`${UPSTREAM_ORIGIN}/epg/base.xml`],
+    });
+    expect(baseId.res.status).toBe(201);
+    const baseGuide = await fetchFeed(`/f/${baseId.data.playlist.feedKey}/epg.xml`);
+    expect(baseGuide.headers.get("x-epg-matched")).toBe("1");
+    const baseXml = await baseGuide.text();
+    expect(baseXml).toContain('<channel id="news.jp@SD">');
+    expect(baseXml).toContain('channel="news.jp@SD"');
+    expect(baseXml).toContain("<title>Base Id Show</title>");
+  });
+
+  it("merges EPG into the combined feed and matches DaddyLive channels by name", async () => {
+    const jp = await createEpgPlaylist({ name: "Alpha EPG" });
+    expect(jp.res.status).toBe(201);
+    const dlhd = await apiJson("/api/playlists", {
+      method: "POST",
+      body: JSON.stringify({
+        plugin: "daddylive",
+        name: "DLHD EPG",
+        region: "auto",
+        options: { baseUrl: UPSTREAM_ORIGIN, server: "stream" },
+        epgUrls: [`${UPSTREAM_ORIGIN}/epg/dlhd.xml`],
+      }),
+    });
+    expect(dlhd.res.status).toBe(201);
+    expect(dlhd.data.playlist.epgUrls).toEqual([`${UPSTREAM_ORIGIN}/epg/dlhd.xml`]);
+    const jpChannels = (await getChannels(jp.data.playlist.id)).data.items as any[];
+    const dlhdChannels = (await getChannels(dlhd.data.playlist.id)).data.items as any[];
+    const alphaSports = dlhdChannels.find((channel) => channel.name === "Alpha Sports");
+
+    const list = await apiJson("/api/all-feed");
+    expect(list.res.status).toBe(200);
+    const all = list.data;
+    expect(all.epgPath).toBe(`/all/${all.feedKey}.xml`);
+    expect(all.epgGzipPath).toBe(`/all/${all.feedKey}.xml.gz`);
+    expect(all.epg).toBeNull();
+    expect((await apiJson("/api/all-feed/epg/refresh", { method: "POST" }, false)).res.status).toBe(401);
+
+    const allM3u = await (await fetchFeed(all.path)).text();
+    expect(allM3u.split("\n")[0]).toBe(`#EXTM3U url-tvg="${ORIGIN}${all.epgPath}"`);
+
+    const guideRes = await fetchFeed(all.epgPath);
+    expect(guideRes.status).toBe(200);
+    expect(guideRes.headers.get("x-epg-channels")).toBe(String(jpChannels.length + dlhdChannels.length));
+    expect(guideRes.headers.get("x-epg-matched")).toBe("6");
+    expect(guideRes.headers.get("x-epg-programmes")).toBe("6");
+    const xml = await guideRes.text();
+    expect(xml).toContain("<title>Evening News</title>");
+    expect(xml).toContain("<title>Alpha Live</title>");
+    expect(xml).toContain('channel="101"');
+    expect(xml).toContain("<title>Beta Bulletin</title>");
+    expect(xml).toContain('channel="102"');
+    expect(xml).toContain(`<channel id="${alphaSports.tvgId}">`);
+    // Header check on the DaddyLive feed as well.
+    const dlhdM3u = await (await fetchFeed(`/f/${dlhd.data.playlist.feedKey}/playlist.m3u`)).text();
+    expect(dlhdM3u.split("\n")[0]).toBe(
+      `#EXTM3U url-tvg="${ORIGIN}/f/${dlhd.data.playlist.feedKey}/epg.xml"`,
+    );
+
+    const refreshed = await apiJson("/api/all-feed/epg/refresh", { method: "POST" });
+    expect(refreshed.res.status).toBe(200);
+    expect(refreshed.data).toMatchObject({
+      ok: true,
+      path: all.epgPath,
+      gzipPath: all.epgGzipPath,
+      status: { totalChannels: jpChannels.length + dlhdChannels.length, matchedChannels: 6, programmes: 6 },
+    });
+    const listAfterRefresh = await apiJson("/api/all-feed");
+    expect(listAfterRefresh.data.epg).toMatchObject({ matchedChannels: 6, version: refreshed.data.version });
+
+    // Disabling a channel removes it from the combined guide.
+    await apiJson(`/api/channels/${alphaSports.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false }),
+    });
+    const afterDisable = await fetchFeed(all.epgPath);
+    expect(afterDisable.headers.get("x-epg-channels")).toBe(String(jpChannels.length + dlhdChannels.length - 1));
+    expect(afterDisable.headers.get("x-epg-matched")).toBe("5");
+    const afterXml = await afterDisable.text();
+    expect(afterXml).not.toContain('channel="101"');
+    expect(afterXml).not.toContain("Alpha Live");
+    expect(afterXml).toContain("Beta Bulletin");
+
+    // Rotating the combined key invalidates the old guide URL and serves the new one.
+    const rotated = await apiJson("/api/all-feed/rotate", { method: "POST" });
+    expect(rotated.res.status).toBe(200);
+    expect((await fetchFeed(all.epgPath)).status).toBe(404);
+    expect((await fetchFeed(rotated.data.epgPath)).status).toBe(200);
+    expect((await fetchFeed(all.epgGzipPath)).status).toBe(404);
+    expect((await fetchFeed(rotated.data.epgGzipPath)).status).toBe(200);
   });
 });
 

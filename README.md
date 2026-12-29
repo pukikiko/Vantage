@@ -9,6 +9,7 @@ Everything is private by default:
 - **One combined M3U** (`/all/<allFeedKey>.m3u`) contains every enabled channel from every ingested playlist and has its own rotatable key.
 - **Per-channel enable/disable** controls which channels appear in client playlists and whether their relays respond. Channels start enabled, and state survives playlist refreshes. The dashboard also offers **bulk enable/disable** for every channel matching the current search or category filter.
 - **Plugins** extend Vantage with new channel sources and stream resolvers. A built-in [DaddyLive plugin](#daddylive-plugin) resolves dlive/DLHD channels to playable HLS without leaving Vantage.
+- **EPG (XMLTV guide)**: every player M3U advertises a proxied XMLTV guide covering all enabled channels. Guide data is fetched from free public XMLTV sources, matched by `tvg-id` / channel name, filtered and remapped to Vantage channel IDs, and served from a capability URL with caching and gzip.
 - **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
 - **Public pages** (sign-in) contain no description of what the application does.
 
@@ -100,9 +101,33 @@ Channels are **enabled by default**. Each channel row has a toggle:
 - API: `PATCH /api/channels/:id` with `{"enabled": false}` or `{"enabled": true}` (optionally combined with `"region": "kr"` / `"region": null`).
 - Bulk API: `POST /api/playlists/:id/channels/bulk` with `{"enabled": false, "search": "...", "group": "..."}`. `search` and `group` are optional; when both are given they intersect, matching the channel list filters. Returns `{"updated": N, "enabled": ..., "filter": {...}, "playlist": {...}}`.
 
+### EPG (XMLTV guide)
+
+Every per-playlist player M3U starts with a `url-tvg` header pointing at Vantage's proxied guide:
+
+```
+#EXTM3U url-tvg="https://<your-worker>/f/<feedKey>/epg.xml"
+```
+
+The combined feed advertises `https://<your-worker>/all/<allFeedKey>.xml`. Both guides use the same capability key as the M3U (no admin cookie needed), support `HEAD` and `OPTIONS`, and offer raw `.xml.gz` variants (`Content-Type: application/gzip`). `.xml` returns plain XML to clients without compression support, while Cloudflare automatically compresses it (gzip / brotli / zstd) for clients that accept it. Disabled channels are omitted just like in the M3U.
+
+- **Channel entries for every enabled channel**: the generated XMLTV always includes a `<channel>` entry whose `id` matches the M3U `tvg-id` (Channels without a source `tvg-id` use their stable Vantage channel ID as a fallback `tvg-id`). Channels with matching listings get `<programme>` entries; unmatched channels remain present with no schedule instead of disappearing.
+- **Source matching**: source channels are matched by exact XMLTV ID, base ID before an iptv-org `@feed` suffix (`CNNj.jp@SD` → `CNNj.jp`), and normalized display name (case/punctuation/bracketed tags/country and quality suffixes). Programmes are rewritten to the Vantage `tvg-id` and limited to the window from 6 hours ago through 72 hours ahead.
+- **Sources**: the guide URL is derived from:
+  1. Per-playlist custom EPG source URLs (`epgUrls`, max 8, editable in **Settings → EPG sources** or via the API). Custom sources override auto selection.
+  2. `url-tvg` / `x-tvg-url` headers discovered when an M3U is ingested from a URL or pasted content.
+  3. Built-in automatic sources when no custom source is set:
+     - **DaddyLive** plugin playlists use [Mikoshi-nyudo/dlhd](https://github.com/Mikoshi-nyudo/dlhd)'s DaddyLive guide (regenerated upstream; ~400 of 900 channel names match current listings).
+     - **Japan** and **South Korea** country playlists use [Open-EPG](https://www.open-epg.com/) and [epg.lat](https://epg.lat/) country guides.
+     - Other regions/playlists need custom EPG URLs (one XMLTV URL per line in Settings).
+- **Caching**: generated guides are cached for 30 minutes in the Worker isolate and Cloudflare Cache API, so players reuse one build. `POST /api/playlists/:id/epg/refresh` (or **Refresh guide** in the dashboard) rebuilds immediately and records per-source stats. Response headers include `X-EPG-Cache: HIT|MISS`, `X-EPG-Channels`, `X-EPG-Mapped`, `X-EPG-Matched` and `X-EPG-Programmes`.
+- **Dashboard**: the Player M3U and All playlists panels show the guide URL with **Copy guide** and **Refresh guide** actions plus the matched-channel/programme counts and last update.
+
+EPG upstreams are public third-party services and can change or rate-limit; coverage depends on which channels each source covers. All guide source URLs go through the same URL-safety checks as playlists (private hosts are blocked unless `ALLOW_PRIVATE_HOSTS=true`).
+
 ### Player authentication
 
-Feed URLs are capability URLs: anyone with the key can fetch that M3U and relay its streams. They cannot access the dashboard or admin API. Rotate the feed key if a player URL leaks.
+Feed URLs are capability URLs: anyone with the key can fetch that M3U and relay its streams. The same key unlocks that playlist's EPG guide. They cannot access the dashboard or admin API. Rotate the feed key if a player URL leaks (this also rotates the guide URL).
 
 For an extra layer, put Cloudflare Access in front of the Worker and configure a service token on your player (VLC supports custom HTTP headers).
 
@@ -286,10 +311,13 @@ All admin endpoints require the session cookie from `POST /api/auth/login` (`{"p
 | `GET` | `/api/all-feed` | Combined-feed key, path, enabled/total channel counts and playlist count |
 | `POST` | `/api/all-feed/rotate` | Issue a new combined-feed key |
 | `GET` | `/api/regions/probe?region=jp` | Probe actual relay colo/country/latency |
-| `GET` / `POST` | `/api/playlists` | List / create playlists. Provide exactly one source: `url`, `content`, or `plugin` (plus optional `options` object for plugin playlists); also accepts `region`, `fallbackRegions`, `userAgent`, `referer`, `name` |
-| `GET` / `PATCH` / `DELETE` | `/api/playlists/:id` | Detail+groups / update settings (`pluginOptions` are fixed at creation) / delete |
+| `GET` / `POST` | `/api/playlists` | List / create playlists. Provide exactly one source: `url`, `content`, or `plugin` (plus optional `options` object for plugin playlists); also accepts `region`, `fallbackRegions`, `userAgent`, `referer`, `name`, `epgUrls` (array of XMLTV URLs) |
+| `GET` / `PATCH` / `DELETE` | `/api/playlists/:id` | Detail+groups / update settings including `epgUrls` (`pluginOptions` are fixed at creation) / delete |
 | `POST` | `/api/playlists/:id/refresh` | Re-fetch and re-parse |
 | `POST` | `/api/playlists/:id/rotate-feed` | Issue a new feed key |
+| `GET` | `/api/playlists/:id/epg` | EPG guide paths, resolved source URLs and stored last-refresh status |
+| `POST` | `/api/playlists/:id/epg/refresh` | Rebuild the playlist guide and return per-source match stats |
+| `POST` | `/api/all-feed/epg/refresh` | Rebuild the combined guide for every enabled channel |
 | `GET` | `/api/playlists/:id/channels?search=&group=&limit=&offset=` | Paged channel list |
 | `POST` | `/api/playlists/:id/channels/bulk` | Enable/disable all channels matching optional `search` / `group` filters (`{"enabled": false, "search": "...", "group": "..."}`) |
 | `GET` | `/api/playlists/:id/channels/:channelId/probe?region=` | Stream kind/region metadata for the player |
@@ -299,8 +327,10 @@ Player-facing (capability key in path, no admin cookie):
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET`/`HEAD` | `/all/:allFeedKey.m3u?region=` | Combined M3U of every enabled channel across all playlists |
-| `GET`/`HEAD` | `/f/:feedKey/playlist.m3u?region=` | Per-playlist M3U with relayed stream URLs (enabled channels only) |
+| `GET`/`HEAD` | `/all/:allFeedKey.m3u?region=` | Combined M3U of every enabled channel across all playlists (`url-tvg` points at the combined guide) |
+| `GET`/`HEAD` | `/all/:allFeedKey.xml` (or `.xml.gz`) | Combined XMLTV guide for all enabled channels |
+| `GET`/`HEAD` | `/f/:feedKey/playlist.m3u?region=` | Per-playlist M3U with relayed stream URLs (enabled channels only; `url-tvg` points at the playlist guide) |
+| `GET`/`HEAD` | `/f/:feedKey/epg.xml` (or `.xml.gz`) | Per-playlist XMLTV guide (matched listings remapped to channel `tvg-id`s) |
 | `GET`/`HEAD` | `/f/:feedKey/s/:channelId?region=` | Primary stream relay (manifest rewrite or passthrough; 404 while disabled) |
 | `GET`/`HEAD` | `/f/:feedKey/r/:channelId?r=&u=&sig=` | Signed manifest child / segment / key relay |
 
@@ -319,6 +349,7 @@ src/
   m3u.ts       M3U parser + player M3U builder
   signing.ts   HMAC signing for relay URLs
   db.ts        D1 schema + queries
+  epg.ts       XMLTV source fetching, matching, filtering/remapping and guide caching
   http.ts      URL safety, response helpers, base64url
   regions.ts   Region catalog + validation
   env.ts       Bindings and constants
@@ -344,5 +375,5 @@ Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) (Apach
 - Plugins are compiled into the Worker; there is no remote plugin marketplace or dynamic code loading.
 - The DaddyLive plugin depends on third-party upstream pages and CDNs; when they change, its extractors or fallback order may need updating. Its first channel tune can take several seconds while failing players cascade; later requests reuse the cached session.
 - DaddyLive's Turnstile-gated dembed players (PLAYER 1/3/7) only work with a configured solver service; the solver runs a real browser and may need a non-datacenter address or headed Chromium (`SOLVER_HEADLESS=0` under Xvfb) if Cloudflare rejects the automated browser. Other player servers continue to work without a solver.
-- No DVR/EPG/catch-up features.
+- No DVR or catch-up features. EPG coverage depends on free public XMLTV sources; channels without listings still appear in the guide with no programmes, and other regions/playlists can add their own XMLTV URLs.
 - Live stream playback in browsers depends on hls.js/mpegts.js and codec support; use VLC or another player for anything the browser can't decode.

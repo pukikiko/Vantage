@@ -736,6 +736,14 @@ textarea:focus-visible {
   flex: none;
 }
 
+.url-row.epg-row {
+  padding-top: 0;
+}
+
+.url-row.epg-row code {
+  color: var(--muted);
+}
+
 .panel-foot {
   display: flex;
   align-items: center;
