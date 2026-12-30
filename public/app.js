@@ -135,34 +135,59 @@
   const ICONS = {
     plus: '<path d="M12 5v14M5 12h14"/>',
     refresh: '<path d="M20 11a8 8 0 0 0-14.6-3.2M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 3.2M20 20v-4h-4"/>',
-    sliders: '<path d="M4 6h9M17 6h3M4 12h2M10 12h10M4 18h7M15 18h5"/><circle cx="15" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="13" cy="18" r="2"/>',
+    sliders: '<path d="M4 6h9M17 6h3M4 12h2M10 12h10M4 18h7M15 18h5"/><rect x="13" y="4" width="4" height="4"/><rect x="6" y="10" width="4" height="4"/><rect x="11" y="16" width="4" height="4"/>',
     trash: '<path d="M4 7h16M9 7V4.8h6V7M6.5 7l.9 12.2h9.2L17.5 7M10 11v4.5M14 11v4.5"/>',
     play: '<path d="M7.5 4.8v14.4L19.5 12 7.5 4.8Z" fill="currentColor" stroke="none"/>',
-    copy: '<rect x="9" y="9" width="11" height="11" rx="2.2"/><path d="M5.5 15H5a1.8 1.8 0 0 1-1.8-1.8V5A1.8 1.8 0 0 1 5 3.2h8.2A1.8 1.8 0 0 1 15 5v.5"/>',
-    download: '<path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5M4.5 19.5h15"/>',
-    search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
-    x: '<path d="M6 6l12 12M18 6 6 18"/>',
-    external: '<path d="M13.5 5H19v5.5M19 5l-8.5 8.5M10 5.5H6.8A1.8 1.8 0 0 0 5 7.3v9.9A1.8 1.8 0 0 0 6.8 19h9.9a1.8 1.8 0 0 0 1.8-1.8V14"/>',
-    check: '<path d="m5 12.5 4.4 4.4L19 7.2"/>',
-    alert: '<path d="M12 3.8 2.8 20h18.4L12 3.8Z"/><path d="M12 9.5v4.8"/><circle cx="12" cy="16.9" r=".6" fill="currentColor"/>',
-    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".7" fill="currentColor"/>',
-    chevronDown: '<path d="m6 9 6 6 6-6"/>',
-    route: '<circle cx="5.5" cy="18.5" r="2"/><circle cx="18.5" cy="5.5" r="2"/><path d="M7.5 18.5h5.2a3.2 3.2 0 0 0 3.2-3.2V8.5M14 10.5l1.9-2 1.9 2" transform="translate(0 0)"/>',
-    tv: '<rect x="3" y="5" width="18" height="12.5" rx="2.2"/><path d="M8 21h8M12 17.5V21"/>',
+    copy: '<rect x="8" y="8" width="12" height="12"/><path d="M16 8V4H4v12h4"/>',
+    download: '<path d="M12 3v12M6 10l6 6 6-6M4 20h16"/>',
+    search: '<rect x="4" y="4" width="11" height="11"/><path d="m15 15 5 5"/>',
+    x: '<path d="M5 5l14 14M19 5 5 19"/>',
+    external: '<path d="M13 4h7v7M20 4l-9 9M10 4H4v16h16v-6"/>',
+    check: '<path d="M4 12l5 5L20 6"/>',
+    alert: '<path d="M12 3.5 2.5 20h19L12 3.5Z"/><path d="M12 9.5v5M12 17v.5"/>',
+    info: '<rect x="4" y="4" width="16" height="16"/><path d="M12 11v5M12 7.5v.5"/>',
+    chevronDown: '<path d="m5 8 7 8 7-8"/>',
+    route: '<rect x="3" y="16" width="5" height="5"/><rect x="16" y="3" width="5" height="5"/><path d="M8 18.5h6a4 4 0 0 0 4-4V8M15 11l3-3 3 3"/>',
+    tv: '<rect x="3" y="4" width="18" height="13"/><path d="M8 21h8M12 17v4"/>',
     layers: '<path d="m12 3.5 9 4.7-9 4.7-9-4.7 9-4.7Z"/><path d="m3.8 12.3 8.2 4.3 8.2-4.3M3.8 16.2 12 20.5l8.2-4.3"/>',
-    clock: '<circle cx="12" cy="12" r="8.6"/><path d="M12 7.3v5l3.2 1.9"/>',
+    clock: '<rect x="4" y="4" width="16" height="16"/><path d="M12 8v4.5l3 1.8"/>',
     link: '<path d="M10.2 13.8a4.2 4.2 0 0 0 5.9 0l3-3a4.2 4.2 0 0 0-5.9-5.9l-1.4 1.4"/><path d="M13.8 10.2a4.2 4.2 0 0 0-5.9 0l-3 3a4.2 4.2 0 0 0 5.9 5.9l1.4-1.4"/>',
     file: '<path d="M7 3.5h7l4 4V20a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20V5a1.5 1.5 0 0 1 1-1.5Z"/><path d="M14 3.8V8h4"/>',
-    broadcast: '<circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>',
-    radar: '<circle cx="12" cy="12" r="8.6"/><circle cx="12" cy="12" r="4.2"/><circle cx="12" cy="12" r="1.1" fill="currentColor" stroke="none"/><path d="M12 3.4V2M20.6 12H22"/>',
-    key: '<circle cx="8" cy="15.5" r="4"/><path d="m11 12.6 8.2-8.2M16.5 7.2l2.8 2.8M14 9.8l1.8 1.8"/>',
+    broadcast: '<rect x="10.5" y="10.5" width="3" height="3" fill="currentColor" stroke="none"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>',
+    radar: '<rect x="3.5" y="3.5" width="17" height="17"/><rect x="7.5" y="7.5" width="9" height="9"/><rect x="11" y="11" width="2" height="2" fill="currentColor" stroke="none"/><path d="M12 3.5V1.5M20.5 12h2"/>',
+    key: '<rect x="4" y="11" width="6" height="6"/><path d="m10 11 8.5-7M16 6l2.5 2.5M14 8.5l2 2"/>',
     shield: '<path d="M12 3 4.5 6v5.5c0 4.5 3.1 7.8 7.5 9.5 4.4-1.7 7.5-5 7.5-9.5V6L12 3Z"/><path d="m8.8 12 2.2 2.2 4.3-4.4"/>',
     cursor: '<path d="M5 3.8 19 11l-6.2 1.8L10 19 5 3.8Z"/>',
   };
 
   function icon(name, size) {
     const s = size || 18;
-    return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
+    return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">${ICONS[name] || ""}</svg>`;
+  }
+
+  function currentTheme() {
+    return document.documentElement.getAttribute("data-theme") === "paper" ? "paper" : "ink";
+  }
+
+  function syncThemeUI() {
+    const theme = currentTheme();
+    const label = $("#themeLabel");
+    const btn = $("#themeToggle");
+    if (label) label.textContent = theme === "paper" ? "Paper" : "Ink";
+    if (btn) btn.setAttribute("aria-label", `Switch to ${theme === "paper" ? "Ink" : "Paper"} theme`);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "paper" ? "#F4EDE9" : "#0C0A09");
+  }
+
+  function toggleTheme() {
+    const next = currentTheme() === "paper" ? "ink" : "paper";
+    document.documentElement.setAttribute("data-theme", next);
+    try {
+      localStorage.setItem("mfc-theme", next);
+    } catch (_) {
+      /* ignore */
+    }
+    syncThemeUI();
   }
 
   function timeAgo(iso) {
@@ -174,6 +199,7 @@
     const sec = Math.floor(ms / 1000);
     if (sec < 45) return "just now";
     const min = Math.floor(sec / 60);
+    if (min < 1) return "just now";
     if (min < 60) return `${min} min ago`;
     const hr = Math.floor(min / 60);
     if (hr < 24) return `${hr} hr${hr === 1 ? "" : "s"} ago`;
@@ -313,6 +339,7 @@
   // ---------------------------------------------------------------------------
 
   async function init() {
+    syncThemeUI();
     bindGlobalEvents();
     try {
       const [config, list, allFeed, plugins] = await Promise.all([
@@ -710,7 +737,7 @@
       </div>
       <div class="url-row">
         <code id="allFeedUrl">${esc(allFeedUrl())}</code>
-        <button type="button" class="btn btn-primary btn-sm" data-action="copy-all-feed">Copy</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="copy-all-feed">Copy</button>
         <button type="button" class="btn btn-secondary btn-sm" data-action="download-all-feed" title="Download combined M3U" aria-label="Download combined M3U">Download</button>
       </div>
       <div class="url-row epg-row">
@@ -2590,6 +2617,9 @@
           break;
         case "open-add":
           openPlaylistModal("add");
+          break;
+        case "toggle-theme":
+          toggleTheme();
           break;
         case "export-config":
           exportConfig();

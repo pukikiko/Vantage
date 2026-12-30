@@ -26,11 +26,14 @@
       "new_sqlite_classes": ["Egress"]
     }
   ],
+  // D1 database: leave database_id unset and Wrangler 4.45+ provisions it on
+  // first deploy. To use an existing database, run
+  //   npx wrangler d1 create vantage-iptv-proxy
+  // and paste the returned database_id here.
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "vantage-iptv-proxy",
-      "database_id": "894572e4-3968-4514-8a59-75cecff98d3f"
+      "database_name": "vantage-iptv-proxy"
     }
   ],
   "observability": {

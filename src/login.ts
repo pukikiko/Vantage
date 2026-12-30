@@ -5,55 +5,209 @@
 export function renderLoginPage(options: { configured: boolean }): string {
   const configured = options.configured;
   const favicon =
-    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2314171c'/%3E%3Cpath d='M18 20l14 26 14-26' fill='none' stroke='%23e7eaf0' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23FA8072'/%3E%3Ctext x='30' y='50' font-family='Georgia,serif' font-style='italic' font-size='54' text-anchor='middle' fill='%231B0B08'%3EV%3C/text%3E%3C/svg%3E";
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="ink">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0C0A09">
 <meta name="robots" content="noindex,nofollow">
 <title>Sign in · Vantage</title>
 <link rel="icon" href="${favicon}">
 <style>
-  :root { --bg:#0d0f12; --panel:#14171c; --line:#252a32; --text:#e8ebf0; --muted:#8a929e; --faint:#5f6773; --accent:#e9b15c; --red:#ff7b7b; }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; }
+  @font-face {
+    font-family: "Instrument Serif";
+    src: url("/fonts/InstrumentSerif-Italic.woff2") format("woff2");
+    font-style: italic;
+    font-weight: 400;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "IBM Plex Mono";
+    src: url("/fonts/IBMPlexMono-400.woff2") format("woff2");
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "IBM Plex Mono";
+    src: url("/fonts/IBMPlexMono-600.woff2") format("woff2");
+    font-style: normal;
+    font-weight: 600;
+    font-display: swap;
+  }
+  :root {
+    color-scheme: dark;
+    --bg: #0C0A09;
+    --surface: #141110;
+    --text: #F7F1EE;
+    --muted: #B7A9A3;
+    --faint: #948680;
+    --accent: #FA8072;
+    --accent-hover: #FF978B;
+    --accent-text: #FD9284;
+    --accent-soft: rgba(250, 128, 114, 0.14);
+    --accent-wash: rgba(250, 128, 114, 0.08);
+    --on-accent: #1B0B08;
+    --line: rgba(247, 241, 238, 0.13);
+    --line-strong: rgba(247, 241, 238, 0.25);
+    --focus: #FFAA9C;
+    --danger: #E0605A;
+    --danger-soft: rgba(224, 96, 90, 0.12);
+    --field-bg: rgba(255, 244, 240, 0.04);
+    --glass-bg-strong: rgba(255, 243, 239, 0.085);
+    --glass-border-strong: rgba(255, 235, 228, 0.27);
+    --glass-highlight: rgba(255, 255, 255, 0.14);
+    --hard-shadow: #FFC8BD;
+    --font-display: "Instrument Serif", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+    --font-body: "IBM Plex Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  }
+  *, *::before, *::after { box-sizing: border-box; border-radius: 0; }
+  html, body { min-height: 100%; }
   body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 13px;
+    line-height: 1.6;
     -webkit-font-smoothing: antialiased;
-    display: flex; align-items: center; justify-content: center; padding: 24px;
   }
-  .card { width: 100%; max-width: 360px; }
-  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 34px; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
-  .mark { width: 28px; height: 28px; border-radius: 7px; background: var(--panel); border: 1px solid var(--line); display: grid; place-items: center; }
-  h1 { font-size: 24px; line-height: 1.2; letter-spacing: -0.025em; font-weight: 650; margin: 0 0 8px; }
-  .sub { margin: 0 0 26px; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
-  label { display: block; font-size: 12.5px; font-weight: 550; color: var(--muted); margin-bottom: 7px; }
+  ::selection { background: var(--accent); color: var(--on-accent); }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  .card {
+    width: 100%;
+    max-width: 420px;
+    padding: 36px 32px 32px;
+    border: 1px solid var(--glass-border-strong);
+    background: var(--glass-bg-strong);
+    box-shadow: inset 0 1px 0 var(--glass-highlight), 0 24px 60px rgba(0, 0, 0, 0.36), 8px 8px 0 var(--accent);
+    -webkit-backdrop-filter: blur(32px) saturate(150%);
+    backdrop-filter: blur(32px) saturate(150%);
+  }
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .card { background: #171312; }
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    margin-bottom: 38px;
+  }
+  .mark { display: block; width: 13px; height: 13px; flex: none; background: var(--accent); }
+  .brand-name {
+    font-family: var(--font-display);
+    font-style: italic;
+    font-size: 30px;
+    font-weight: 400;
+    line-height: 0.82;
+    letter-spacing: -0.025em;
+  }
+  h1 {
+    margin: 0 0 10px;
+    font-family: var(--font-display);
+    font-style: italic;
+    font-weight: 400;
+    font-size: clamp(2.75rem, 8vw, 3.5rem);
+    line-height: 0.92;
+    letter-spacing: -0.02em;
+  }
+  .sub {
+    margin: 0 0 28px;
+    color: var(--muted);
+    font-size: 11.5px;
+    line-height: 1.7;
+  }
+  label {
+    display: block;
+    margin-bottom: 8px;
+    color: var(--muted);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+  }
   input {
-    width: 100%; height: 42px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line);
-    background: var(--panel); color: var(--text); font: inherit; font-size: 14px; outline: none;
+    width: 100%;
+    height: 44px;
+    padding: 0 13px;
+    border: 1px solid var(--line-strong);
+    background: var(--field-bg);
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 12px;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
-  input:focus { border-color: #6b5a3d; box-shadow: 0 0 0 3px rgba(233,177,92,.12); }
-  button {
-    width: 100%; height: 42px; margin-top: 14px; border: 0; border-radius: 8px; cursor: pointer;
-    background: var(--text); color: #14171c; font: inherit; font-size: 14px; font-weight: 650;
+  input:hover { border-color: var(--faint); }
+  input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent), inset 0 0 0 2px var(--accent-wash);
   }
-  button:hover { background: #fff; }
-  button:disabled { opacity: .55; cursor: wait; }
-  .error { display: none; margin: 14px 0 0; color: var(--red); font-size: 13px; line-height: 1.45; }
+  button[type="submit"] {
+    width: 100%;
+    height: 46px;
+    margin-top: 16px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
+    font-family: var(--font-body);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.2s ease;
+  }
+  button[type="submit"]:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    transform: translate(-2px, -2px);
+    box-shadow: 4px 4px 0 var(--hard-shadow);
+  }
+  button[type="submit"]:active:not(:disabled) { transform: none; box-shadow: none; }
+  button[type="submit"]:disabled { opacity: 0.55; cursor: wait; }
+  .error {
+    display: none;
+    margin: 16px 0 0;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--danger);
+    background: var(--danger-soft);
+    color: var(--text);
+    font-size: 11px;
+    line-height: 1.65;
+  }
   .error.show { display: block; }
-  .note { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.65; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
+  .note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.75; }
+  code {
+    padding: 2px 6px;
+    border: 1px solid var(--line);
+    background: rgba(0, 0, 0, 0.24);
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 11px;
+  }
+  @media (max-width: 420px) {
+    .card { padding: 28px 22px 24px; box-shadow: inset 0 1px 0 var(--glass-highlight), 0 24px 60px rgba(0, 0, 0, 0.36), 6px 6px 0 var(--accent); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
 </style>
 </head>
 <body>
 <main class="card">
   <div class="brand">
-    <span class="mark" aria-hidden="true">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M5 6l7 13 7-13" stroke="#e8ebf0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </span>
-    <span>Vantage</span>
+    <span class="mark" aria-hidden="true"></span>
+    <span class="brand-name">Vantage</span>
   </div>
   ${
     configured

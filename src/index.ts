@@ -226,6 +226,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     return await handleAuthRoute(request, env, path);
   }
 
+  // Public typeface files for the sign-in page (non-sensitive static assets).
+  if (/^\/fonts\/[A-Za-z0-9._-]+\.woff2$/.test(path) && (request.method === "GET" || request.method === "HEAD")) {
+    if (env.ASSETS) return await env.ASSETS.fetch(request);
+  }
+
   // Player-facing relay routes: authenticated by per-playlist feed keys.
   if (path.startsWith("/f/")) {
     return await routeFeed(request, env, url);

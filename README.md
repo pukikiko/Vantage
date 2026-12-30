@@ -1,6 +1,21 @@
-# Vantage IPTV Proxy
+# Vantage
 
-A region-aware IPTV proxy for Cloudflare Workers. Give it M3U playlists and an egress region for each playlist; Vantage fetches playlists and relays every channel, HLS variant, segment, init map and encryption key through that region. It includes a minimal web dashboard, a built-in HLS / MPEG-TS player, and a protected M3U URL you can paste into VLC, TiviMate, IPTV Smarters or any M3U-compatible player.
+**Region-aware IPTV proxy for Cloudflare Workers.** Give Vantage M3U playlists and an egress region for each one; it fetches the playlists and relays every channel, HLS variant, segment, init map and encryption key through that region. It ships with a web dashboard, a built-in HLS / MPEG-TS player, EPG support and protected M3U URLs you can paste into VLC, TiviMate, IPTV Smarters, Kodi or any M3U-compatible player.
+
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-FA8072?style=flat-square&logo=cloudflare&logoColor=1B0B08)](https://workers.cloudflare.com/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Tests](https://img.shields.io/badge/tests-67%20passing-8FA98A?style=flat-square)](#tests)
+[![Design system](https://img.shields.io/badge/design-MFC%20Salmon%20Standard-FA8072?style=flat-square)](https://github.com/pukikiko/mfc-design-system)
+
+![Vantage dashboard — playlist relays, player M3U and EPG URLs, and the channel list](docs/screenshots/dashboard.png)
+
+## Why Vantage?
+
+- **Geo-aware relaying.** Each playlist gets an egress profile. Cloudflare Durable Objects pinned with location hints fetch upstream playlists and streams from that region, with country-targeted pools for Japan (`jp`) and South Korea (`kr`).
+- **Private by default.** The dashboard and API sit behind an admin session. Player URLs use 256-bit capability keys you can rotate independently.
+- **Everything a player needs.** Per-playlist and combined M3U feeds, proxy-rewritten HLS, signed segment URLs, XMLTV EPG guides and per-channel enable/disable controls.
+- **Extensible.** A first-class plugin system powers a built-in DaddyLive resolver, with an optional Playwright solver for its Turnstile-gated players.
+- **Small and self-contained.** Vanilla dashboard with no build step, zero runtime dependencies beyond Cloudflare, and vendored browser players and fonts so no third-party CDN is needed at runtime.
 
 Everything is private by default:
 
@@ -13,6 +28,87 @@ Everything is private by default:
 - **Instance config export/import**: download a JSON snapshot of playlists, channels, enabled/region state, EPG sources and feed keys, and import it to restore or migrate an instance.
 - **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
 - **Public pages** (sign-in) contain no description of what the application does.
+
+## Screenshots
+
+The dashboard follows the [MFC Design System](https://github.com/pukikiko/mfc-design-system) — Instrument Serif italic headings, IBM Plex Mono UI text, frosted glass panes, square corners and Salmon `#FA8072` accents — with an **Ink** (dark) and **Paper** (light) theme.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/player.png" alt="Built-in player relaying an HLS stream through the Japan region">
+      <br><sub><strong>Built-in player</strong> — hls.js / mpegts.js with region switching and live relay status.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/regions.png" alt="Regions dialog probing every egress region for colo and latency">
+      <br><sub><strong>Regions probe</strong> — verifies the actual Cloudflare colo and latency for every relay.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/dashboard-paper.png" alt="Vantage dashboard in the light Paper theme">
+      <br><sub><strong>Paper theme</strong> — the alternate light palette, switchable from the top bar.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/add-playlist.png" alt="Add playlist dialog with M3U URL, paste and plugin tabs">
+      <br><sub><strong>Add playlist</strong> — M3U URL, pasted M3U or plugin source, with region, EPG and failover options.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/sign-in.png" alt="Minimal Vantage sign-in page">
+      <br><sub><strong>Sign-in</strong> — deliberately generic and gated by ADMIN_PASSWORD.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/mobile.png" alt="Vantage dashboard on a narrow mobile viewport">
+      <br><sub><strong>Responsive</strong> — sidebar playlists collapse into a horizontal strip on small screens.</sub>
+    </td>
+  </tr>
+</table>
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Preset playlists](#preset-playlists)
+- [Regions](#regions)
+- [Player M3U URL](#player-m3u-url)
+- [EPG (XMLTV guide)](#epg-xmltv-guide)
+- [Export / import instance config](#export--import-instance-config)
+- [Player authentication](#player-authentication)
+- [Relay behavior](#relay-behavior)
+- [Plugins](#plugins)
+- [DaddyLive plugin](#daddylive-plugin)
+- [Requirements](#requirements)
+- [Local development](#local-development)
+- [Tests](#tests)
+- [Deploy](#deploy)
+- [API overview](#api-overview)
+- [Project layout](#project-layout)
+- [Limitations](#limitations)
+- [Credits](#credits)
+
+## Quick start
+
+```bash
+npm install
+cp .dev.vars.example .dev.vars    # set ADMIN_PASSWORD, optionally ALLOW_PRIVATE_HOSTS=true
+npm run dev                       # http://localhost:8787
+```
+
+Wrangler creates a local D1 database automatically. Tables are also created lazily by the Worker on first use. Open `/login`, sign in with the password from `.dev.vars`, then add a playlist.
+
+Deploying to your own Cloudflare account takes a few commands:
+
+```bash
+npx wrangler login
+npx wrangler d1 create vantage-iptv-proxy   # paste the database_id into wrangler.jsonc
+npm run deploy
+npx wrangler secret put ADMIN_PASSWORD
+openssl rand -base64 32 | npx wrangler secret put SESSION_SECRET
+openssl rand -base64 32 | npx wrangler secret put SIGNING_SECRET
+```
+
+See [Deploy](#deploy) for the non-interactive, solver and Workers Builds workflows.
 
 ## Preset playlists
 
@@ -104,7 +200,7 @@ Channels are **enabled by default**. Each channel row has a toggle:
 - API: `PATCH /api/channels/:id` with `{"enabled": false}` or `{"enabled": true}` (optionally combined with `"region": "kr"` / `"region": null`).
 - Bulk API: `POST /api/playlists/:id/channels/bulk` with `{"enabled": false, "search": "...", "group": "..."}`. `search` and `group` are optional; when both are given they intersect, matching the channel list filters. Returns `{"updated": N, "enabled": ..., "filter": {...}, "playlist": {...}}`.
 
-### EPG (XMLTV guide)
+## EPG (XMLTV guide)
 
 Every per-playlist player M3U starts with a `url-tvg` header pointing at Vantage's proxied guide:
 
@@ -114,7 +210,7 @@ Every per-playlist player M3U starts with a `url-tvg` header pointing at Vantage
 
 The combined feed advertises `https://<your-worker>/all/<allFeedKey>.xml`. Both guides use the same capability key as the M3U (no admin cookie needed), support `HEAD` and `OPTIONS`, and offer raw `.xml.gz` variants (`Content-Type: application/gzip`). `.xml` returns plain XML to clients without compression support, while Cloudflare automatically compresses it (gzip / brotli / zstd) for clients that accept it. Disabled channels are omitted just like in the M3U.
 
-- **Channel entries for every enabled channel**: the generated XMLTV always includes a `<channel>` entry whose `id` matches the M3U `tvg-id` (Channels without a source `tvg-id` use their stable Vantage channel ID as a fallback `tvg-id`). Channels with matching listings get `<programme>` entries; unmatched channels remain present with no schedule instead of disappearing.
+- **Channel entries for every enabled channel**: the generated XMLTV always includes a `<channel>` entry whose `id` matches the M3U `tvg-id` (channels without a source `tvg-id` use their stable Vantage channel ID as a fallback `tvg-id`). Channels with matching listings get `<programme>` entries; unmatched channels remain present with no schedule instead of disappearing.
 - **Source matching**: source channels are matched by exact XMLTV ID, base ID before an iptv-org `@feed` suffix (`CNNj.jp@SD` → `CNNj.jp`), and normalized display name (case/punctuation/bracketed tags/country and quality suffixes). Programmes are rewritten to the Vantage `tvg-id` and limited to the window from 6 hours ago through 72 hours ahead.
 - **Sources**: the guide URL is derived from:
   1. Per-playlist custom EPG source URLs (`epgUrls`, max 8, editable in **Settings → EPG sources** or via the API). Custom sources override auto selection.
@@ -128,7 +224,7 @@ The combined feed advertises `https://<your-worker>/all/<allFeedKey>.xml`. Both 
 
 EPG upstreams are public third-party services and can change or rate-limit; coverage depends on which channels each source covers. All guide source URLs go through the same URL-safety checks as playlists (private hosts are blocked unless `ALLOW_PRIVATE_HOSTS=true`).
 
-### Export / import instance config
+## Export / import instance config
 
 The top bar has **Export** and **Import** actions (APIs: `GET /api/config/export`, `POST /api/config/import`; admin session required).
 
@@ -137,7 +233,7 @@ The top bar has **Export** and **Import** actions (APIs: `GET /api/config/export
 - Limits: import body up to 20 MB, 200 playlists and 20,000 channels overall; each channel's source URL (http/https or valid `plugin://`) and playlist source/EPG/plugin options are validated with the same rules as normal creation.
 - The exported file contains capability keys (feed URLs) and pasted source credentials if any — treat it as sensitive.
 
-### Player authentication
+## Player authentication
 
 Feed URLs are capability URLs: anyone with the key can fetch that M3U and relay its streams. The same key unlocks that playlist's EPG guide. They cannot access the dashboard or admin API. Rotate the feed key if a player URL leaks (this also rotates the guide URL).
 
@@ -181,7 +277,7 @@ interface VantagePlugin {
 
 `src/plugins/kit.ts` provides shared helpers: `fetchBuffered` (region-chain fetch with failover and per-region attempt diagnostics), `pluginProxyHeaders` (CORS, `X-Proxy-Region`, `X-Egress-Cola`, `X-Stream-Kind`, `X-Proxy-Duration-Ms`), and `pluginTextResponse`. The stream handler should emit those headers so probes and the dashboard player can read the stream kind and actual relay region.
 
-### DaddyLive plugin
+## DaddyLive plugin
 
 The built-in `daddylive` plugin ports [Lunatic16/daddylive-stream-resolver](https://github.com/Lunatic16/daddylive-stream-resolver) into the Worker runtime:
 
@@ -205,7 +301,7 @@ The built-in `daddylive` plugin ports [Lunatic16/daddylive-stream-resolver](http
 
 DaddyLive upstream pages, embed encryption and CDN rules are third-party and can change without notice. If player pages move, set the playlist's **Upstream base URL** option when creating the plugin playlist. Use this plugin only in accordance with the laws and terms of service that apply to you.
 
-#### DaddyLive solver
+### DaddyLive solver
 
 The optional solver is a standalone FlareSolverr-style headless-browser service bundled in [`solver/`](solver/README.md). It uses Playwright Chromium to solve Turnstile on the dembed embed page and relay manifests/segments from the same browser session (same address, TLS fingerprint and cookies).
 
@@ -252,7 +348,7 @@ Wrangler creates a local D1 database automatically. Tables are also created lazi
 
 Local Wrangler has no real Cloudflare colos, so region hints and `jp`/`kr` pools cannot be verified locally. Use `wrangler dev --remote` or a deployed Worker to see real placements in the Regions modal. Note: `--remote` uses real Cloudflare resources; use a separate D1/preview setup if you don't want to touch production data.
 
-### Tests
+## Tests
 
 ```bash
 npm run check   # tsc --noEmit + vitest (unit + integration in workerd)
@@ -268,8 +364,12 @@ Integration tests run the Worker in workerd with real D1 + Durable Objects, and 
 # Authenticate (or export CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID)
 npx wrangler login
 
-# 1. Deploy. This repository's wrangler.jsonc already points at the provisioned
-#    D1 database `vantage-iptv-proxy` (database_id 894572e4-...).
+# Optional if you want an explicit database id; Wrangler 4.45+ can also
+# auto-provision D1 on first deploy when database_id is omitted.
+npx wrangler d1 create vantage-iptv-proxy
+# Paste the returned database_id into wrangler.jsonc.
+
+# 1. Deploy the Worker.
 npm run deploy
 
 # 2. Set the admin password and recommended stable secrets.
@@ -284,13 +384,7 @@ npx wrangler secret put DADDYLIVE_SOLVER_TOKEN
 
 The Worker fails closed if `ADMIN_PASSWORD` is missing: the sign-in page shows that access is not configured, and no API or asset is reachable.
 
-If you deploy this code under a different Cloudflare account (or recreate the database), create a D1 database and replace `database_id` in `wrangler.jsonc`:
-
-```bash
-npx wrangler d1 create vantage-iptv-proxy
-```
-
-With no `database_id`, Wrangler 4.45+ can also auto-provision D1 on first deploy. Tables are created lazily by the Worker, so no migration step is required either way.
+Tables are created lazily by the Worker, so no migration step is required. The optional SQL files in `migrations/` mirror that schema if you prefer applying them explicitly (`npm run db:migrate:local` / `db:migrate:remote`).
 
 ### Non-interactive deploy
 
@@ -364,35 +458,34 @@ Unauthenticated non-API routes redirect to `/login`; unauthenticated API calls r
 
 ```
 src/
-  index.ts     Worker router, auth, admin API, feed playlist route
-  auth.ts      Password check, HMAC session cookies
-  login.ts     Generic standalone sign-in page (public)
-  egress.ts    Durable Object relay, location hints, JP/KR pool, probes
-  stream.ts    Resource resolution, failover, manifest/segment proxying
+  index.ts         Worker router, auth, admin API, feed playlist route
+  auth.ts          Password check, HMAC session cookies
+  login.ts         Generic standalone sign-in page (public)
+  egress.ts        Durable Object relay, location hints, JP/KR pool, probes
+  stream.ts        Resource resolution, failover, manifest/segment proxying
   streamBuffer.ts  Bounded read-ahead buffer for slow-viewer stream decoupling
-  hls.ts       HLS URI rewriting
-  m3u.ts       M3U parser + player M3U builder
-  signing.ts   HMAC signing for relay URLs
-  db.ts        D1 schema + queries
-  epg.ts       XMLTV source fetching, matching, filtering/remapping and guide caching
-  instance.ts  Instance config export/import validation and apply
-  http.ts      URL safety, response helpers, base64url
-  regions.ts   Region catalog + validation
-  env.ts       Bindings and constants
+  hls.ts           HLS URI rewriting
+  m3u.ts           M3U parser + player M3U builder
+  signing.ts       HMAC signing for relay URLs
+  db.ts            D1 schema + queries
+  epg.ts           XMLTV source fetching, matching, filtering/remapping and guide caching
+  instance.ts      Instance config export/import validation and apply
+  http.ts          URL safety, response helpers, base64url
+  regions.ts       Region catalog + validation
+  env.ts           Bindings and constants
   plugins/
-    types.ts   Plugin contracts (channel source + stream handler contexts)
-    kit.ts     Shared plugin fetch/response helpers
-    index.ts   Plugin registry, plugin:// URL parser, option validation
-    daddylive/ Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, solver client, premium decrypt, HLS relay, unwrap, embedded GIF WASM kernel)
-solver/        Optional FlareSolverr-style Playwright solver service for DaddyLive (Docker + Node)
-public/        Minimal dashboard (vanilla HTML/CSS/JS), fonts, vendored players
-migrations/    Optional explicit D1 migrations (runtime lazy schema matches them)
-test/          Unit + workerd integration tests and fake upstream
-scripts/       Vendor copy script + GIF WASM kernel source/build script
-wrangler.jsonc Worker config (assets gated via run_worker_first, DO + D1 bindings)
+    types.ts       Plugin contracts (channel source + stream handler contexts)
+    kit.ts         Shared plugin fetch/response helpers
+    index.ts       Plugin registry, plugin:// URL parser, option validation
+    daddylive/     Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, solver client, premium decrypt, HLS relay, unwrap, embedded GIF WASM kernel)
+solver/            Optional FlareSolverr-style Playwright solver service for DaddyLive (Docker + Node)
+public/            Dashboard (vanilla HTML/CSS/JS), MFC design tokens + fonts, vendored players
+docs/screenshots/  README screenshots
+migrations/        Optional explicit D1 migrations (runtime lazy schema matches them)
+test/              Unit + workerd integration tests and fake upstream
+scripts/           Vendor copy script + GIF WASM kernel source/build script
+wrangler.jsonc     Worker config (assets gated via run_worker_first, DO + D1 bindings)
 ```
-
-Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) (Apache-2.0) and [mpegts.js](https://github.com/xqq/mpegts.js) (Apache-2.0); license files are in `public/vendor/`. Fonts: Manrope and JetBrains Mono (SIL OFL).
 
 ## Limitations
 
@@ -403,3 +496,9 @@ Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) (Apach
 - DaddyLive's Turnstile-gated dembed players (PLAYER 1/3/7) only work with a configured solver service; the solver runs a real browser and may need a non-datacenter address or headed Chromium (`SOLVER_HEADLESS=0` under Xvfb) if Cloudflare rejects the automated browser. Other player servers continue to work without a solver.
 - No DVR or catch-up features. EPG coverage depends on free public XMLTV sources; channels without listings still appear in the guide with no programmes, and other regions/playlists can add their own XMLTV URLs.
 - Live stream playback in browsers depends on hls.js/mpegts.js and codec support; use VLC or another player for anything the browser can't decode.
+
+## Credits
+
+- UI styling follows the [MFC Design System — The Salmon Standard](https://github.com/pukikiko/mfc-design-system).
+- Typefaces: **Instrument Serif** and **IBM Plex Mono** (SIL Open Font License 1.1); self-hosted in `public/fonts/` with their licence files.
+- Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) and [mpegts.js](https://github.com/xqq/mpegts.js) (Apache-2.0); licence files are in `public/vendor/`.
