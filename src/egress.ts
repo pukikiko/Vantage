@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { MAX_POOL_NODES, UPSTREAM_CONNECT_TIMEOUT_MS } from "./env";
-import { getRegion, type RegionId, type RegionHint } from "./regions";
+import { getRegion, REGION_HINTS, type RegionId, type RegionHint } from "./regions";
 
 // ---------------------------------------------------------------------------
 // Shared types
@@ -513,8 +513,234 @@ export async function resolvePoolNode(env: Env, region: RegionId): Promise<PoolN
   );
 }
 
-/** Send one request through the relay selected for `region` (or directly for auto). */
+
+// ---------------------------------------------------------------------------
+// Origin-aware "auto" routing
+// ---------------------------------------------------------------------------
+// "auto" used to fetch directly from whichever Cloudflare edge handled the
+// viewer request. That is close to the viewer, not necessarily the stream
+// host. We instead race lightweight HEAD probes for the target host through
+// the fixed regional relay objects, remember the fastest (and next-fastest)
+// relay per host in memory + D1, and send the real request through the relay
+// closest to the origin. If probing fails, we fall back to the direct edge.
+
+interface AutoRouteEntry {
+  candidates: RegionHint[];
+  expiresAt: number;
+}
+
+const AUTO_ROUTE_TTL_MS = 30 * 60 * 1000;
+const AUTO_PROBE_TIMEOUT_MS = 2_000;
+const AUTO_PROBE_CANDIDATES: RegionHint[] = [...REGION_HINTS];
+const AUTO_ROUTE_KEY_PREFIX = "auto:route:v1:";
+
+const autoRouteMemory = new Map<D1Database, Map<string, AutoRouteEntry>>();
+const autoRouteInflight = new Map<D1Database, Map<string, Promise<AutoRouteEntry | null>>>();
+
+export function resetAutoRouteCache(): void {
+  autoRouteMemory.clear();
+  autoRouteInflight.clear();
+}
+
+function isRegionHint(value: unknown): value is RegionHint {
+  return typeof value === "string" && (REGION_HINTS as readonly string[]).includes(value);
+}
+
+function autoHostKey(targetUrl: string): string | null {
+  try {
+    const url = new URL(targetUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return url.host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function parseAutoRouteValue(raw: string | null | undefined): AutoRouteEntry | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as { candidates?: unknown; expiresAt?: unknown };
+    if (!value || typeof value !== "object") return null;
+    if (typeof value.expiresAt !== "number" || value.expiresAt <= Date.now()) return null;
+    if (!Array.isArray(value.candidates)) return null;
+    const candidates = value.candidates.filter(isRegionHint);
+    if (candidates.length === 0) return null;
+    return { candidates: Array.from(new Set(candidates)).slice(0, 3), expiresAt: value.expiresAt };
+  } catch {
+    return null;
+  }
+}
+
+function memoryAutoRoute(db: D1Database, host: string): AutoRouteEntry | null {
+  const entry = autoRouteMemory.get(db)?.get(host);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    autoRouteMemory.get(db)?.delete(host);
+    return null;
+  }
+  return entry;
+}
+
+function storeMemoryAutoRoute(db: D1Database, host: string, entry: AutoRouteEntry): void {
+  let map = autoRouteMemory.get(db);
+  if (!map) {
+    map = new Map();
+    autoRouteMemory.set(db, map);
+  }
+  map.set(host, entry);
+}
+
+async function loadAutoRouteFromDb(env: Env, host: string): Promise<AutoRouteEntry | null> {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+      .bind(AUTO_ROUTE_KEY_PREFIX + host)
+      .first<{ value: string }>();
+    return parseAutoRouteValue(row?.value);
+  } catch {
+    return null;
+  }
+}
+
+async function persistAutoRoute(env: Env, host: string, entry: AutoRouteEntry): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+      .bind(AUTO_ROUTE_KEY_PREFIX + host, JSON.stringify(entry))
+      .run();
+  } catch {
+    /* route cache persistence is best effort */
+  }
+}
+
+interface AutoProbeResult {
+  hint: RegionHint;
+  latencyMs: number;
+  status: number;
+}
+
+async function probeAutoCandidate(
+  env: Env,
+  hint: RegionHint,
+  probeUrl: string,
+  headers: Record<string, string> | undefined,
+): Promise<AutoProbeResult | null> {
+  const startedAt = Date.now();
+  try {
+    const result = await fetchViaNode(
+      env,
+      `${FIXED_NODE_PREFIX}${hint}`,
+      hint,
+      "auto",
+      {
+        url: probeUrl,
+        method: "HEAD",
+        headers,
+        timeoutMs: AUTO_PROBE_TIMEOUT_MS,
+      },
+      null,
+    );
+    const status = result.meta.status;
+    await result.response.body?.cancel().catch(() => undefined);
+    if (status >= 500) return null;
+    return { hint, latencyMs: Date.now() - startedAt, status };
+  } catch {
+    return null;
+  }
+}
+
+async function probeAutoRoute(
+  env: Env,
+  targetUrl: string,
+  headers: Record<string, string> | undefined,
+): Promise<AutoRouteEntry | null> {
+  let probeUrl: string;
+  try {
+    probeUrl = `${new URL(targetUrl).origin}/`;
+  } catch {
+    return null;
+  }
+  const settled = await Promise.all(
+    AUTO_PROBE_CANDIDATES.map((hint) => probeAutoCandidate(env, hint, probeUrl, headers)),
+  );
+  const reachable = settled.filter((item): item is AutoProbeResult => item !== null);
+  if (reachable.length === 0) return null;
+  reachable.sort((a, b) => a.latencyMs - b.latencyMs || (a.status < 500 ? -1 : 1));
+  return {
+    candidates: reachable.slice(0, 3).map((item) => item.hint),
+    expiresAt: Date.now() + AUTO_ROUTE_TTL_MS,
+  };
+}
+
+async function resolveAutoRoute(env: Env, targetUrl: string, headers?: Record<string, string>): Promise<AutoRouteEntry | null> {
+  const host = autoHostKey(targetUrl);
+  if (!host) return null;
+
+  const cached = memoryAutoRoute(env.DB, host);
+  if (cached) return cached;
+  const fromDb = await loadAutoRouteFromDb(env, host);
+  if (fromDb) {
+    storeMemoryAutoRoute(env.DB, host, fromDb);
+    return fromDb;
+  }
+
+  let inflight = autoRouteInflight.get(env.DB);
+  if (!inflight) {
+    inflight = new Map();
+    autoRouteInflight.set(env.DB, inflight);
+  }
+  const pending = inflight.get(host);
+  if (pending) return await pending;
+
+  const job = (async () => {
+    const route = await probeAutoRoute(env, targetUrl, headers);
+    if (route) {
+      storeMemoryAutoRoute(env.DB, host, route);
+      await persistAutoRoute(env, host, route);
+    }
+    return route;
+  })().finally(() => {
+    const map = autoRouteInflight.get(env.DB);
+    if (map?.get(host) === job) map.delete(host);
+  });
+  inflight.set(host, job);
+  return await job;
+}
+
+async function fetchViaAuto(env: Env, init: EgressRequest): Promise<EgressResult> {
+  const route = await resolveAutoRoute(env, init.url, init.headers);
+  if (!route || route.candidates.length === 0) {
+    return await fetchDirect("auto", init);
+  }
+
+  let lastResult: EgressResult | null = null;
+  let lastError: unknown = null;
+  for (let index = 0; index < route.candidates.length; index++) {
+    const hint = route.candidates[index]!;
+    try {
+      const result = await fetchViaNode(env, `${FIXED_NODE_PREFIX}${hint}`, hint, "auto", init);
+      if (result.meta.status >= 500 && index < route.candidates.length - 1) {
+        await result.response.body?.cancel().catch(() => undefined);
+        lastResult = result;
+        continue;
+      }
+      return result;
+    } catch (error) {
+      lastError = error;
+      if (index === route.candidates.length - 1) break;
+    }
+  }
+  if (lastResult) return lastResult;
+  if (lastError) {
+    throw lastError instanceof Error ? lastError : new EgressTransportError("Auto relay failed");
+  }
+  return await fetchDirect("auto", init);
+}
+
+/** Send one request through the relay selected for `region` (or nearest for auto). */
 export async function fetchViaRegion(env: Env, region: RegionId, init: EgressRequest): Promise<EgressResult> {
+  if (region === "auto") return await fetchViaAuto(env, init);
   const info = getRegion(region);
   if (!info.hint) return fetchDirect(region, init);
 

@@ -13,7 +13,8 @@
     "check": "npm run typecheck && npm run test",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "vendor": "node scripts/vendor.mjs"
+    "vendor": "node scripts/vendor.mjs",
+    "gif-kernel": "node scripts/build-gif-kernel.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.2",

@@ -1942,52 +1942,276 @@
 
   function attachHls(p, video, url, seq) {
     const Hls = window.Hls;
-    const hls = new Hls({
+    const current = () => state.player === p && seq === p.attemptSeq;
+    let hls = null;
+    let watchdog = null;
+    let networkRestarts = 0;
+    let mediaRecovered = false;
+    let stallJumps = 0;
+    let lastTime = video.currentTime || 0;
+    let stalledSince = Date.now();
+    let manifestParsed = false;
+    let slowStreak = 0;
+    let goodStreak = 0;
+
+    const clearWatchdog = () => {
+      if (watchdog !== null) {
+        window.clearInterval(watchdog);
+        watchdog = null;
+      }
+    };
+    p.cleanupFns.push(clearWatchdog);
+
+    const onVideoPlaying = () => {
+      if (!current()) return;
+      stalledSince = Date.now();
+      lastTime = video.currentTime;
+      stallJumps = 0;
+    };
+    const onVideoWaiting = () => {
+      if (!current() || !manifestParsed) return;
+      stalledSince = Date.now();
+    };
+    video.addEventListener("playing", onVideoPlaying);
+    video.addEventListener("waiting", onVideoWaiting);
+    p.cleanupFns.push(() => {
+      video.removeEventListener("playing", onVideoPlaying);
+      video.removeEventListener("waiting", onVideoWaiting);
+    });
+
+    const hlsLoadPolicy = (ttfbMs, loadMs, timeoutRetries, errorRetries, baseDelayMs, maxDelayMs) => ({
+      default: {
+        maxTimeToFirstByteMs: ttfbMs,
+        maxLoadTimeMs: loadMs,
+        timeoutRetry: {
+          maxNumRetry: timeoutRetries,
+          retryDelayMs: baseDelayMs,
+          maxRetryDelayMs: maxDelayMs,
+          backoff: "linear",
+        },
+        errorRetry: {
+          maxNumRetry: errorRetries,
+          retryDelayMs: baseDelayMs,
+          maxRetryDelayMs: maxDelayMs,
+          backoff: "linear",
+        },
+      },
+    });
+
+    const hlsConfig = () => ({
       // Main-thread transmuxing avoids worker MediaSource shutdown races when
       // the player modal closes mid-stream.
       enableWorker: false,
       lowLatencyMode: true,
-      backBufferLength: 90,
-      manifestLoadingTimeOut: 15000,
-      levelLoadingTimeOut: 15000,
-      fragLoadingTimeOut: 25000,
-      manifestLoadingMaxRetry: 2,
-      levelLoadingMaxRetry: 2,
-      fragLoadingMaxRetry: 4,
+      backBufferLength: 60,
+      maxBufferLength: 45,
+      maxMaxBufferLength: 240,
+      maxBufferSize: 140 * 1000 * 1000,
+      maxBufferHole: 0.5,
+      maxFragLookUpTolerance: 0.5,
+      nudgeMaxRetry: 6,
+      // Keep a few extra segments behind the live edge as a cushion. This is
+      // adjusted at runtime based on measured throughput vs stream bitrate.
+      liveSyncDurationCount: 4,
+      liveMaxLatencyDurationCount: 12,
+      liveSyncOnStallIncrease: 2,
+      manifestLoadPolicy: hlsLoadPolicy(15000, 20000, 3, 5, 700, 6000),
+      playlistLoadPolicy: hlsLoadPolicy(15000, 20000, 3, 6, 700, 6000),
+      fragLoadPolicy: hlsLoadPolicy(20000, 60000, 5, 10, 800, 6000),
+      keyLoadPolicy: hlsLoadPolicy(10000, 20000, 2, 6, 700, 6000),
+      certLoadPolicy: hlsLoadPolicy(10000, 20000, 2, 4, 700, 6000),
     });
-    p.hls = hls;
-    const current = () => state.player === p && seq === p.attemptSeq;
-    hls.on(Hls.Events.MEDIA_ATTACHED, () => {
-      if (current()) hls.loadSource(url);
-    });
-    hls.on(Hls.Events.MANIFEST_PARSED, () => {
-      if (!current()) return;
-      const played = video.play();
-      if (played && typeof played.catch === "function") played.catch(() => {});
-    });
-    let recovered = false;
-    hls.on(Hls.Events.ERROR, (_event, data) => {
-      if (!data || !data.fatal || !current()) return;
-      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
-        recovered = true;
-        try {
-          hls.recoverMediaError();
-          return;
-        } catch (_) {
-          /* fall through to error UI */
+
+    const adaptBuffer = (bytes, elapsedMs, fragDuration) => {
+      if (!hls || !bytes || !elapsedMs || elapsedMs <= 0) return;
+      const level = hls.levels && hls.levels.length ? hls.levels[hls.currentLevel >= 0 ? hls.currentLevel : 0] : null;
+      const measured = (bytes * 8) / (elapsedMs / 1000);
+      const streamBitrate =
+        Number((level && (level.maxBitrate || level.bitrate)) || 0) ||
+        (fragDuration ? (bytes * 8) / fragDuration : 0);
+      if (!streamBitrate || !Number.isFinite(measured) || measured <= 0) return;
+      const ratio = measured / streamBitrate;
+      let desiredSync = 3;
+      let desiredBuffer = 45;
+      if (ratio < 1.4) {
+        slowStreak++;
+        goodStreak = 0;
+        desiredSync = 5;
+        desiredBuffer = 120;
+      } else {
+        goodStreak++;
+        slowStreak = 0;
+        if (ratio < 2.2) {
+          desiredSync = 4;
+          desiredBuffer = 75;
         }
       }
-      const friendly =
-        data.type === Hls.ErrorTypes.NETWORK_ERROR
-          ? "The relay couldn't load the HLS stream."
-          : "The browser couldn't decode this HLS stream.";
-      showPlayerError(`${friendly} Try another region or retry. (${data.details || data.type || "fatal error"})`);
-    });
-    hls.attachMedia(video);
+      const cfg = hls.config;
+      const currentSync = Number(cfg.liveSyncDurationCount) || 3;
+      if (
+        desiredSync > currentSync ||
+        (desiredSync < currentSync && goodStreak >= 4) ||
+        (desiredSync === currentSync && desiredBuffer > (Number(cfg.maxBufferLength) || 0) && slowStreak >= 1)
+      ) {
+        // Poor connections get a larger live cushion / buffer target; healthy
+        // connections shrink back down after a few consistently good segments.
+        cfg.liveSyncDurationCount = desiredSync;
+        cfg.maxBufferLength = desiredBuffer;
+        cfg.maxMaxBufferLength = Math.max(240, desiredBuffer * 2);
+      }
+    };
+
+    const start = () => {
+      clearWatchdog();
+      if (hls) {
+        const old = hls;
+        hls = null;
+        if (p.hls === old) p.hls = null;
+        try {
+          old.destroy();
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      manifestParsed = false;
+      stalledSince = Date.now();
+      lastTime = video.currentTime || 0;
+      const instance = new Hls(hlsConfig());
+      hls = instance;
+      p.hls = instance;
+
+      instance.on(Hls.Events.MEDIA_ATTACHED, () => {
+        if (current() && instance === hls) instance.loadSource(url);
+      });
+      instance.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!current() || instance !== hls) return;
+        manifestParsed = true;
+        stalledSince = Date.now();
+        lastTime = video.currentTime || 0;
+        const played = video.play();
+        if (played && typeof played.catch === "function") played.catch(() => {});
+      });
+      instance.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        if (instance !== hls || !data || !data.frag) return;
+        const stats = data.frag.stats;
+        const loading = stats && stats.loading;
+        const bytes = Number(stats && (stats.loaded || stats.total)) || 0;
+        const elapsedMs =
+          loading && loading.end && loading.first
+            ? loading.end - loading.first
+            : loading && loading.end && loading.start
+              ? loading.end - loading.start
+              : 0;
+        adaptBuffer(bytes, elapsedMs, Number(data.frag.duration) || 0);
+      });
+      instance.on(Hls.Events.ERROR, (_event, data) => {
+        if (!data || !data.fatal || !current() || instance !== hls) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecovered) {
+          mediaRecovered = true;
+          try {
+            instance.recoverMediaError();
+            return;
+          } catch (_) {
+            /* fall through to error UI */
+          }
+        }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRestarts < 2) {
+          networkRestarts++;
+          clearWatchdog();
+          try {
+            instance.destroy();
+          } catch (_) {
+            /* ignore */
+          }
+          if (p.hls === instance) p.hls = null;
+          hls = null;
+          setPlayerOverlay("loading", "Reconnecting…", "Retrying the relay connection");
+          window.setTimeout(() => {
+            if (current()) start();
+          }, 1000 * networkRestarts);
+          return;
+        }
+        const friendly =
+          data.type === Hls.ErrorTypes.NETWORK_ERROR
+            ? "The relay couldn't load the HLS stream."
+            : "The browser couldn't decode this HLS stream.";
+        showPlayerError(`${friendly} Try another region or retry. (${data.details || data.type || "fatal error"})`);
+      });
+
+      instance.attachMedia(video);
+
+      watchdog = window.setInterval(() => {
+        if (!current()) {
+          clearWatchdog();
+          return;
+        }
+        if (instance !== hls || !p.playbackActive || p.errorVisible || !manifestParsed) return;
+        if (video.paused || video.seeking) {
+          lastTime = video.currentTime;
+          stalledSince = Date.now();
+          return;
+        }
+        const now = Date.now();
+        if (video.currentTime > lastTime + 0.1) {
+          lastTime = video.currentTime;
+          stalledSince = now;
+          return;
+        }
+        if (now - stalledSince < 7000) return;
+        if (stallJumps < 2) {
+          const livePos = instance.liveSyncPosition;
+          if (typeof livePos === "number" && Number.isFinite(livePos) && livePos > 0) {
+            try {
+              video.currentTime = livePos;
+            } catch (_) {
+              /* ignore */
+            }
+            try {
+              instance.startLoad();
+            } catch (_) {
+              /* ignore */
+            }
+            const played = video.play();
+            if (played && typeof played.catch === "function") played.catch(() => {});
+            stallJumps++;
+            lastTime = livePos;
+            stalledSince = now;
+            setPlayerOverlay("loading", "Resuming live stream…", "Skipping ahead after a stall");
+            return;
+          }
+          try {
+            instance.startLoad();
+          } catch (_) {
+            /* ignore */
+          }
+          stallJumps++;
+          stalledSince = now;
+          return;
+        }
+        if (networkRestarts < 2) {
+          networkRestarts++;
+          clearWatchdog();
+          try {
+            instance.destroy();
+          } catch (_) {
+            /* ignore */
+          }
+          if (p.hls === instance) p.hls = null;
+          hls = null;
+          setPlayerOverlay("loading", "Reconnecting…", "Restarting the relay connection");
+          window.setTimeout(() => {
+            if (current()) start();
+          }, 1000 * networkRestarts);
+        }
+      }, 1000);
+    };
+
+    start();
   }
 
-  function attachMpegts(p, video, url, seq, onSoftFail, finishError) {
+  function attachMpegts(p, video, url, seq, onSoftFail, finishError, attempt = 0) {
     const mpegts = window.mpegts;
+    const current = () => state.player === p && seq === p.attemptSeq;
     let engine;
     try {
       engine = mpegts.createPlayer(
@@ -1997,8 +2221,16 @@
           url,
           cors: true,
           enableWorker: false,
-          enableStashBuffer: false,
-          stashInitialSize: 128,
+          // Stash buffering holds a few bytes ahead of the decoder and
+          // auto-adjusts its size during slow stretches; disabling it made
+          // low-bandwidth live streams stall on every jitter.
+          enableStashBuffer: true,
+          stashInitialSize: 512 * 1024,
+          lazyLoad: false,
+          autoCleanupSourceBuffer: true,
+          autoCleanupMaxBackwardDuration: 90,
+          autoCleanupMinBackwardDuration: 60,
+          liveBufferLatencyChasing: false,
         },
         { enableWorkerForMSE: false, lazyLoad: false },
       );
@@ -2008,28 +2240,71 @@
       return;
     }
     p.mpegts = engine;
-    const current = () => state.player === p && seq === p.attemptSeq;
     let softFailed = false;
+    let watchdog = null;
+    let retryTimer = null;
+    let lastTime = video.currentTime || 0;
+    let stalledSince = Date.now();
+
+    const clearTimers = () => {
+      if (watchdog !== null) {
+        window.clearInterval(watchdog);
+        watchdog = null;
+      }
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+    p.cleanupFns.push(clearTimers);
+
+    const destroyEngine = () => {
+      if (p.mpegts === engine) p.mpegts = null;
+      try {
+        engine.pause();
+        engine.unload();
+        engine.detachMediaElement();
+        engine.destroy();
+      } catch (_) {
+        /* ignore */
+      }
+      try {
+        video.removeAttribute("src");
+        video.load();
+      } catch (_) {
+        /* ignore */
+      }
+    };
+
+    const reconnect = () => {
+      if (!current()) return;
+      clearTimers();
+      destroyEngine();
+      if (attempt >= 2) {
+        finishError(
+          `The browser couldn't play this MPEG-TS stream after reconnecting. Try another region, or copy the URL into VLC.`,
+        );
+        return;
+      }
+      setPlayerOverlay("loading", "Reconnecting…", "Retrying the live stream");
+      const delay = 1200 * (attempt + 1);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (current()) attachMpegts(p, video, url, seq, onSoftFail, finishError, attempt + 1);
+      }, delay);
+    };
+
     engine.on(mpegts.Events.ERROR, (type, detail) => {
       if (!current()) return;
       if (onSoftFail && !softFailed) {
         softFailed = true;
-        if (p.mpegts === engine) p.mpegts = null;
-        try {
-          engine.pause();
-          engine.unload();
-          engine.detachMediaElement();
-          engine.destroy();
-        } catch (_) {
-          /* ignore */
-        }
-        try {
-          video.removeAttribute("src");
-          video.load();
-        } catch (_) {
-          /* ignore */
-        }
+        clearTimers();
+        destroyEngine();
         onSoftFail();
+        return;
+      }
+      if (attempt < 2) {
+        reconnect();
         return;
       }
       finishError(
@@ -2040,6 +2315,26 @@
     engine.load();
     const played = video.play();
     if (played && typeof played.catch === "function") played.catch(() => {});
+
+    watchdog = window.setInterval(() => {
+      if (!current()) {
+        clearTimers();
+        return;
+      }
+      if (p.mpegts !== engine || p.errorVisible) return;
+      if (video.paused || video.seeking) {
+        lastTime = video.currentTime;
+        stalledSince = Date.now();
+        return;
+      }
+      const now = Date.now();
+      if (video.currentTime > lastTime + 0.1) {
+        lastTime = video.currentTime;
+        stalledSince = now;
+        return;
+      }
+      if (now - stalledSince >= 12000) reconnect();
+    }, 1000);
   }
 
   function attachNative(p, video, url, seq, onSoftFail, finishError) {

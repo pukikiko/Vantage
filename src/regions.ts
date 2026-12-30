@@ -50,8 +50,9 @@ export const REGIONS: RegionInfo[] = [
   {
     id: "auto",
     code: "AUTO",
-    name: "Auto (edge)",
-    description: "No placement hint — fetch from the Cloudflare edge nearest each request.",
+    name: "Auto (nearest origin)",
+    description:
+      "Probes regional relays and routes each upstream host through the relay closest to the stream server (falls back to the request edge if probes fail).",
     hint: null,
     bestEffort: false,
   },

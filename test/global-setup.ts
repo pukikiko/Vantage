@@ -912,6 +912,25 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
     }
     return;
   }
+  // Segments that answer 503 twice before succeeding exercise the core relay's
+  // transient retry behavior on signed resource requests.
+  if (path === "/resilient/master.m3u8") {
+    send(
+      res,
+      200,
+      `#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n${UPSTREAM_ORIGIN}/resilient/seg.ts\n`,
+      { "content-type": "application/vnd.apple.mpegurl" },
+    );
+    return;
+  }
+  if (path === "/resilient/seg.ts") {
+    if (bump("resilient-seg") <= 2) {
+      send(res, 503, "temporary upstream error", { "content-type": "text/plain" });
+    } else {
+      sendMedia(req, res, tsBytes("RTSEG"), "video/mp2t");
+    }
+    return;
+  }
   if (path === "/always-fail.m3u") {
     send(res, 503, "always down", { "content-type": "text/plain" });
     return;

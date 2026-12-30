@@ -595,6 +595,36 @@ describe("failover, refresh and playlist lifecycle", () => {
     expect(htmlLog.length).toBe(2);
   });
 
+  it("retries a transiently failing signed segment and prefers a nearby relay for auto", async () => {
+    const created = await createTextPlaylist(
+      `#EXTM3U\n#EXTINF:-1,Resilient\n${UPSTREAM_ORIGIN}/resilient/master.m3u8\n`,
+      "auto",
+      { name: "Resilient" },
+    );
+    expect(created.res.status).toBe(201);
+    const { feedKey, id } = created.data.playlist;
+    const channel = (await getChannels(id)).data.items[0];
+
+    const manifestRes = await fetchFeed(`/f/${feedKey}/s/${channel.id}`);
+    expect(manifestRes.status).toBe(200);
+    expect(manifestRes.headers.get("x-proxy-region")).toBe("auto");
+    const segUrl = extractProxyUrls(await manifestRes.text())[0]!;
+    const segRes = await fetchFeed(segUrl);
+    expect(segRes.status).toBe(200);
+    const bytes = new Uint8Array(await segRes.arrayBuffer());
+    expect(new TextDecoder().decode(bytes.slice(4, 9))).toBe("RTSEG");
+    expect(await upstreamLog("/resilient/seg.ts")).toHaveLength(3);
+
+    // Auto routing persists the host's relay candidates for other isolates.
+    const routeRow = await testEnv.DB.prepare("SELECT value FROM settings WHERE key = ?")
+      .bind(`auto:route:v1:127.0.0.1:${new URL(UPSTREAM_ORIGIN).port}`)
+      .first<{ value: string }>();
+    expect(routeRow?.value).toBeTruthy();
+    const route = JSON.parse(routeRow!.value) as { candidates: string[]; expiresAt: number };
+    expect(route.candidates.length).toBeGreaterThan(0);
+    expect(route.expiresAt).toBeGreaterThan(Date.now());
+  });
+
   it("fails over mid-stream when the primary region returns a non-HLS 200 response", async () => {
     const created = await createTextPlaylist(
       `#EXTM3U\n#EXTINF:-1,Geo Flip\n${UPSTREAM_ORIGIN}/flaky-master.m3u8\n`,

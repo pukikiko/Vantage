@@ -29,7 +29,7 @@ See [Japan and South Korea targeting](#japan-and-south-korea-targeting) for how 
 
 | ID | Name | Mechanism |
 | --- | --- | --- |
-| `auto` | Auto (edge) | Direct fetch from the Worker edge handling the request |
+| `auto` | Auto (nearest origin) | Probes regional relays and routes each upstream host through the relay closest to the stream server (falls back to the request edge if probes fail) |
 | `jp` | Japan (targeted) | Country-targeted pool of `apac-ne` relays, verified in Japan (KIX/NRT) before use |
 | `kr` | South Korea (targeted) | Country-targeted pool of `apac-ne` relays, verified in South Korea (ICN) before use |
 | `apac-ne` | Northeast Asia-Pacific | Single `apac-ne` relay (best effort; may land in Japan or South Korea) |
@@ -47,6 +47,8 @@ See [Japan and South Korea targeting](#japan-and-south-korea-targeting) for how 
 Each non-`auto` region is a Durable Object placed with a [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/). The Durable Object makes the upstream `fetch()`, so traffic leaves Cloudflare from the data center where that object runs. Objects are pinned once created.
 
 The **Regions** modal in the dashboard probes every relay by fetching `https://www.cloudflare.com/cdn-cgi/trace` through it and shows the actual Cloudflare colo and latency.
+
+`auto` is origin-aware: for each upstream hostname it races lightweight `HEAD /` probes through the fixed regional relay objects, picks the fastest (plus the next two as failover candidates), and sends the actual request through that relay instead of the Cloudflare edge nearest the viewer. The result is cached for 30 minutes in memory and shared isolates through D1 (`settings` key `auto:route:v1:<host>`). First use of a new host pays a short probe cost; if probes fail, `auto` falls back to a direct edge fetch.
 
 ### Japan and South Korea targeting
 
@@ -144,12 +146,20 @@ For an extra layer, put Cloudflare Access in front of the Worker and configure a
 ## Relay behavior
 
 - **HLS**: master/media playlists are rewritten (`#EXT-X-STREAM-INF`, `#EXT-X-MEDIA`, `#EXT-X-KEY`, `#EXT-X-MAP`, segments, parts, etc.). Relative URLs resolve against the final URL after redirects. Multiple `URI="..."` attributes per line are handled.
-- **Sniffing**: playlists, streams and sub-resources are classified by extension and content type. Ambiguous responses (e.g. no extension, `application/octet-stream` / `text/plain`) are peeked byte-by-byte: `#EXTM3U` bodies are rewritten, anything else is streamed onward without buffering the whole body.
+- **Sniffing**: playlists, streams and sub-resources are classified by extension and content type. Ambiguous responses (e.g. no extension, `application/octet-stream` / `text/plain`) are peeked byte-by-byte: `#EXTM3U` bodies are rewritten, anything else is streamed onward without buffering the whole body. Plain MPEG-TS / wrapped-segment detection uses native `Uint8Array.indexOf` scans, so multi-megabyte segments no longer burn Worker CPU time.
 - **MPEG-TS / MP4 / audio**: streamed through with `Range` / `If-Range` forwarded. The browser player uses hls.js for HLS, mpegts.js for MPEG-TS and native playback for MP4/audio.
+- **Read-ahead buffer**: binary stream bodies are wrapped in a bounded prefetch queue sized from `Content-Length` (128 KB minimum, up to the segment size or a 4 MB cap; 512 KB for unknown-length streams). Prefetching decouples upstream origins from slow viewers so a low-bandwidth client does not backpressure the origin into a stall.
+- **Transient retries**: a single-region stream/resource fetch retries transient transport failures and HTTP `408/425/429/500/502/503/504` with short backoff (twice on signed child resources, once on primary streams) before returning `502`.
 - **Headers**: playlist-level `User-Agent` and `Referer` can be set per playlist. Per-channel `#EXTVLCOPT:http-user-agent`, `#EXTVLCOPT:http-referrer`, `#EXTHTTP:{...}` and `#EXTINF` attributes `http-user-agent` / `http-referrer` (used by iptv-org lists) override them.
 - **Failover**: each playlist can list fallback regions. A region only wins if it returns a 2xx response that passes validation (an HLS manifest must start with `#EXTM3U`), so geo-blocked 200 HTML pages fail over too. Once a manifest is served, its signed child URLs stay pinned to the region that served it.
 - **Security**: only `http(s)` URLs; loopback/private/local hosts are blocked in production (`ALLOW_PRIVATE_HOSTS=true` opts in for local dev). Request bodies and playlists are capped at 5 MB, channels at 20,000 per playlist. `Set-Cookie` from upstreams is stripped and CORS headers are normalized.
 - **Refresh**: refreshes preserve the old channel list if upstream fails and surface the error in the dashboard. On success, channels that still exist keep their ID, enabled state and region override; new channels get fresh IDs and start enabled. Player M3U feeds always reflect the latest channel data.
+
+### Poor-bandwidth playback reliability
+
+- **Player buffers adapt to measured throughput**: the built-in hls.js player starts with a 4-segment live cushion, larger forward/back buffers (`maxBufferLength` 45 s, `maxMaxBufferLength` 240 s, `maxBufferSize` 140 MB) and retry policies that keep trying transient fragment/playlist failures (up to 10 fragment error retries and 5 timeout retries with backoff) before showing `fragLoadError`. When measured fragment throughput falls below ~1.4× the stream bitrate it grows the live cushion to 5 segments and `maxBufferLength` to 120 s; after a consistent healthy streak it shrinks back toward 3 segments / 45 s.
+- **Stall recovery**: a watchdog skips to the live sync position / calls `startLoad()` after 7 s without playback progress, and a fatal network error or prolonged stall reconnects the HLS pipeline twice before showing the error UI. MPEG-TS channels use `mpegts.js`'s adaptive stash buffer (`enableStashBuffer: true`, 512 KB initial, auto-expanding during slow stretches) and reconnect the engine on network errors or after 12 s of no progress.
+- **Worker-side retries and buffering** keep flaky origins from surfacing as player errors: transient 5xx/429 responses are retried with backoff, DaddyLive segment downloads have per-chunk stall timeouts and resume partial downloads with `Range` requests, and proxied bodies are prefetched through the bounded read-ahead buffer described above.
 
 ## Plugins
 
@@ -186,7 +196,8 @@ The built-in `daddylive` plugin ports [Lunatic16/daddylive-stream-resolver](http
   - falls back to the solver's generic `request.get` when other player/embed pages hit a Cloudflare challenge.
   When every player fails, the `502` response groups each player's failure reason (for example `PLAYER 1 (stream), PLAYER 3 (watch), PLAYER 7 (hub): dembed token solver failed (…)` or `dembed token required (Turnstile verification required)` when no solver is configured; `PLAYER 2 (cast): cast embed blocked by CDN (HTTP 403); …`) so it is clear whether the preferred player is blocked or the alternatives are unavailable too. Upstream availability changes frequently; some channels have no working player at a given time.
 - **Sessions**: resolved sessions (playable URL, referer, family metadata, expiry, actual player) are cached in memory and in D1 `settings` under `plugin:daddylive:session:<channel>:<player>`, so Worker isolates share them. Wideiptv sessions refresh their token before re-resolving.
-- **Relay**: HLS manifests are fetched through the channel's egress region and rewritten into Vantage signed `/r/` URLs; `#EXT-X-PROGRAM-DATE-TIME` lines are removed. Dembed edges get a freshly minted playlist `t=` token per fetch, stub media playlists are refetched once, and WebP/PNG polyglot segments (`EXIF`, `IEND`, `iTXt` payloads, `KWP1`/`kwLn` pixel-packed, `TIKTIKPX` pixel payloads, raw markers) are unwrapped to MPEG-TS. Hub/livelive24 WebM sessions stream through directly.
+- **Relay**: HLS manifests are fetched through the channel's egress region and rewritten into Vantage signed `/r/` URLs; `#EXT-X-PROGRAM-DATE-TIME` lines are removed. Dembed edges get a freshly minted playlist `t=` token per fetch, stub media playlists are refetched once, and WebP/PNG polyglot segments (`EXIF`, `IEND`, `iTXt` payloads, `KWP1`/`kwLn` pixel-packed, `TIKTIKPX` pixel payloads, raw markers, and TIKTIKGF GIFs) are unwrapped to MPEG-TS. Plain MPEG-TS segments use a fast path with no scan; GIF unwrapping runs in a small embedded WebAssembly LZW kernel (`src/plugins/daddylive/gifKernel.ts`, rebuilt from `scripts/gif-kernel/gif_kernel.c` with `npm run gif-kernel`) with a JS fallback for interlaced/odd GIFs, keeping large segments within Worker CPU limits (the old pure-JS decoder intermittently tripped Cloudflare error 1102 / 503). Hub/livelive24 WebM sessions stream through directly.
+- **Resilient media fetch**: segment/manifest downloads enforce idle and total read timeouts, retry transient statuses and transport errors up to 3 times with backoff, and resume interrupted media downloads with `Range` when the origin supports `206 Partial Content` (restarting cleanly if it answers `200`).
 - **Options**:
   - `server` — preferred player: `stream` (default), `cast`, `watch`, `plus`, `casting`, `player`, `hub`.
   - `baseUrl` — optional upstream origin override (default `https://thedaddy.li`; the site redirects to its current mirror). Private/localhost bases are rejected in production.
@@ -227,6 +238,7 @@ DADDYLIVE_SOLVER_TOKEN=local-solver-token
 - Cloudflare account with Workers and D1 (the free plan works; Durable Objects on SQLite are available on the free plan).
 - Node.js 20+ and Wrangler 4.45+ (for automatic D1 provisioning) for local development/deployment.
 - Optional, for the DaddyLive Turnstile solver: Docker (or Node.js 20+ with Playwright Chromium) on a host that can run a headless browser.
+- Optional, only to regenerate the embedded GIF unwrap kernel: `clang` with a `wasm32` target (`npm run gif-kernel`). The generated `src/plugins/daddylive/gifKernel.ts` is committed, so normal builds and deploys do not need it.
 
 ## Local development
 
@@ -246,7 +258,7 @@ Local Wrangler has no real Cloudflare colos, so region hints and `jp`/`kr` pools
 npm run check   # tsc --noEmit + vitest (unit + integration in workerd)
 ```
 
-Integration tests run the Worker in workerd with real D1 + Durable Objects, and a loopback fake IPTV origin (`test/global-setup.ts`) serving HLS playlists, keys, segments with ranges, redirects, header-gated channels, flaky regions, a deterministic trace endpoint that simulates `apac-ne` pool placement (NRT/JP misses before ICN/KR), and a fake DaddyLive upstream (channel list, player/embed pages, dembed token minting, `_econfig`/hub fixtures, WebP/PNG-wrapped segments, 401/403 retry, player-server fallback) plus a fake solver endpoint (Turnstile-gated dembed tokens, AES-CTR encrypted playlists, solver-relayed fetches, challenged pages and bearer auth). Plugin unit tests cover the decrypt extractors, base64/AES helpers, every segment unwrapper, solver helpers (challenge detection, cookie/clearance handling) and premium playlist decryption.
+Integration tests run the Worker in workerd with real D1 + Durable Objects, and a loopback fake IPTV origin (`test/global-setup.ts`) serving HLS playlists, keys, segments with ranges, redirects, header-gated channels, flaky regions, a deterministic trace endpoint that simulates `apac-ne` pool placement (NRT/JP misses before ICN/KR), and a fake DaddyLive upstream (channel list, player/embed pages, dembed token minting, `_econfig`/hub fixtures, WebP/PNG-wrapped segments, 401/403 retry, player-server fallback) plus a fake solver endpoint (Turnstile-gated dembed tokens, AES-CTR encrypted playlists, solver-relayed fetches, challenged pages and bearer auth). Plugin unit tests cover the decrypt extractors, base64/AES helpers, every segment unwrapper (including the WASM GIF kernel path), solver helpers (challenge detection, cookie/clearance handling) and premium playlist decryption. Integration coverage also exercises origin-aware auto routing with persisted host candidates, transient signed-segment retries, and the bounded read-ahead stream buffer.
 
 ## Deploy
 
@@ -357,6 +369,7 @@ src/
   login.ts     Generic standalone sign-in page (public)
   egress.ts    Durable Object relay, location hints, JP/KR pool, probes
   stream.ts    Resource resolution, failover, manifest/segment proxying
+  streamBuffer.ts  Bounded read-ahead buffer for slow-viewer stream decoupling
   hls.ts       HLS URI rewriting
   m3u.ts       M3U parser + player M3U builder
   signing.ts   HMAC signing for relay URLs
@@ -370,12 +383,12 @@ src/
     types.ts   Plugin contracts (channel source + stream handler contexts)
     kit.ts     Shared plugin fetch/response helpers
     index.ts   Plugin registry, plugin:// URL parser, option validation
-    daddylive/ Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, solver client, premium decrypt, HLS relay, unwrap)
+    daddylive/ Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, solver client, premium decrypt, HLS relay, unwrap, embedded GIF WASM kernel)
 solver/        Optional FlareSolverr-style Playwright solver service for DaddyLive (Docker + Node)
 public/        Minimal dashboard (vanilla HTML/CSS/JS), fonts, vendored players
 migrations/    Optional explicit D1 migrations (runtime lazy schema matches them)
 test/          Unit + workerd integration tests and fake upstream
-scripts/       Vendor copy script
+scripts/       Vendor copy script + GIF WASM kernel source/build script
 wrangler.jsonc Worker config (assets gated via run_worker_first, DO + D1 bindings)
 ```
 
@@ -383,10 +396,10 @@ Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) (Apach
 
 ## Limitations
 
-- Location hints and the JP/KR pool are best effort, not guarantees of egress country.
+- Location hints and the JP/KR pool are best effort, not guarantees of egress country. `auto` chooses the lowest measured latency relay for each upstream host (cached 30 minutes), which is a network-distance heuristic rather than a guaranteed geographic match; first use of a new host adds a brief probe step.
 - No server-side transcoding; unsupported codecs/containers must be played by a compatible client.
 - Plugins are compiled into the Worker; there is no remote plugin marketplace or dynamic code loading.
-- The DaddyLive plugin depends on third-party upstream pages and CDNs; when they change, its extractors or fallback order may need updating. Its first channel tune can take several seconds while failing players cascade; later requests reuse the cached session.
+- The DaddyLive plugin depends on third-party upstream pages and CDNs; when they change, its extractors or fallback order may need updating. Its first channel tune can take several seconds while failing players cascade; later requests reuse the cached session. Large polyglot GIF/WebP/PNG segments still require more CPU than plain TS segments, but the WASM kernel and fast unwrap paths keep them below Worker CPU limits in testing.
 - DaddyLive's Turnstile-gated dembed players (PLAYER 1/3/7) only work with a configured solver service; the solver runs a real browser and may need a non-datacenter address or headed Chromium (`SOLVER_HEADLESS=0` under Xvfb) if Cloudflare rejects the automated browser. Other player servers continue to work without a solver.
 - No DVR or catch-up features. EPG coverage depends on free public XMLTV sources; channels without listings still appear in the guide with no programmes, and other regions/playlists can add their own XMLTV URLs.
 - Live stream playback in browsers depends on hls.js/mpegts.js and codec support; use VLC or another player for anything the browser can't decode.

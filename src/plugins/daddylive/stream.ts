@@ -5,6 +5,7 @@ import { rewriteManifest } from "../../hls";
 import { checkHttpUrl } from "../../http";
 import type { RegionId } from "../../regions";
 import { pluginProxyHeaders, pluginTextResponse } from "../kit";
+import { readAheadLimitFor, readAheadStream } from "../../streamBuffer";
 import type { PluginStreamContext } from "../types";
 import { USER_AGENT } from "./config";
 import { decryptPremiumPlaylist } from "./premium";
@@ -38,6 +39,16 @@ import { unwrapWebpMpegTs } from "./unwrap";
 
 const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 20_000;
+// Live segments are fetched with bounded retries and a per-read stall timer so
+// a stalled origin/CDN connection surfaces as a retry instead of pinning the
+// player in a buffering state forever.
+const MAX_REGION_ATTEMPTS = 3;
+const RETRY_BACKOFF_MS = 250;
+const MEDIA_IDLE_TIMEOUT_MS = 12_000;
+const MEDIA_TOTAL_TIMEOUT_MS = 35_000;
+const MANIFEST_IDLE_TIMEOUT_MS = 8_000;
+const MANIFEST_TOTAL_TIMEOUT_MS = 15_000;
+const TRANSIENT_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 interface ChannelLocator {
   channelId: number;
@@ -304,27 +315,20 @@ function mediaLineCount(playlist: string): number {
   return count;
 }
 
-async function readBytesWithLimit(response: Response, limit: number): Promise<Uint8Array> {
-  const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > limit) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error(`Upstream response is larger than ${Math.round(limit / 1024)} KB`);
+class SegmentReadError extends Error {
+  partial: Uint8Array;
+  retryable: boolean;
+
+  constructor(message: string, partial: Uint8Array, retryable: boolean) {
+    super(message);
+    this.name = "SegmentReadError";
+    this.partial = partial;
+    this.retryable = retryable;
   }
-  if (!response.body) return new Uint8Array(0);
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > limit) {
-      await reader.cancel().catch(() => undefined);
-      throw new Error(`Upstream response is larger than ${Math.round(limit / 1024)} KB`);
-    }
-    chunks.push(value);
-  }
+}
+
+function concatChunkList(chunks: Uint8Array[], total: number): Uint8Array {
+  if (chunks.length === 1) return chunks[0]!;
   const merged = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -332,6 +336,91 @@ async function readBytesWithLimit(response: Response, limit: number): Promise<Ui
     offset += chunk.byteLength;
   }
   return merged;
+}
+
+function combineBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.byteLength === 0) return b;
+  if (b.byteLength === 0) return a;
+  const merged = new Uint8Array(a.byteLength + b.byteLength);
+  merged.set(a, 0);
+  merged.set(b, a.byteLength);
+  return merged;
+}
+
+function readChunkWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    reader.read(),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Upstream stalled for ${Math.max(1, Math.round(timeoutMs / 1000))}s`)),
+        timeoutMs,
+      );
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+async function readBytesWithLimit(
+  response: Response,
+  limit: number,
+  options: { idleTimeoutMs?: number; totalTimeoutMs?: number } = {},
+): Promise<Uint8Array> {
+  const idleTimeoutMs = options.idleTimeoutMs ?? MANIFEST_IDLE_TIMEOUT_MS;
+  const totalTimeoutMs = options.totalTimeoutMs ?? MANIFEST_TOTAL_TIMEOUT_MS;
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new SegmentReadError(
+      `Upstream response is larger than ${Math.round(limit / 1024)} KB`,
+      new Uint8Array(0),
+      false,
+    );
+  }
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timedOut = false;
+  const deadline = Date.now() + totalTimeoutMs;
+  try {
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        timedOut = true;
+        throw new Error(`Upstream download exceeded ${Math.round(totalTimeoutMs / 1000)}s`);
+      }
+      const { value, done } = await readChunkWithTimeout(reader, Math.min(idleTimeoutMs, remaining));
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined);
+        throw new SegmentReadError(
+          `Upstream response is larger than ${Math.round(limit / 1024)} KB`,
+          new Uint8Array(0),
+          false,
+        );
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    const message = errorMessage(error);
+    const partial = concatChunkList(chunks, total);
+    if (!(error instanceof SegmentReadError)) {
+      await reader.cancel().catch(() => undefined);
+    }
+    throw new SegmentReadError(timedOut ? message : message, partial, !(error instanceof SegmentReadError) || error.retryable);
+  }
+  return concatChunkList(chunks, total);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function fetchResourceViaSolver(
@@ -476,120 +565,198 @@ async function fetchResource(
   let sawAuth: string | null = null;
 
   for (const region of ctx.regions) {
-    let result;
-    try {
-      result = await ctx.fetchViaRegion(region, {
-        url: fetchUrl,
-        method: "GET",
-        headers: upstreamHeaders(session, fetchUrl),
-        timeoutMs: FETCH_TIMEOUT_MS,
-      });
-    } catch (error) {
-      attempts.push({ region, ok: false, error: errorMessage(error) });
-      continue;
-    }
+    let regionFailure: EgressAttempt | null = null;
+    let resumedBytes: Uint8Array | null = null;
 
-    const status = result.meta.status;
-    if (status < 200 || status >= 300 || status === 204) {
-      await result.response.body?.cancel().catch(() => undefined);
-      const reason = status === 204 ? "Empty response (HTTP 204)" : `HTTP ${status}`;
-      attempts.push(attemptFromResult(result, false, reason));
-      if (status === 401 || status === 403) sawAuth = reason;
-      continue;
-    }
-
-    let bytes: Uint8Array;
-    try {
-      bytes = await readBytesWithLimit(result.response, playlistMode ? MAX_MANIFEST_BYTES : MAX_MEDIA_BYTES);
-    } catch (error) {
-      attempts.push(attemptFromResult(result, false, errorMessage(error)));
-      continue;
-    }
-
-    const regionName = result.meta.region;
-    const colo = result.meta.colo || "";
-    const durationMs = result.meta.durationMs;
-    const finalUrl = result.meta.upstreamUrl || fetchUrl;
-    const contentType = result.response.headers.get("content-type");
-
-    if (isManifestBytes(bytes)) {
-      let text = new TextDecoder("utf-8").decode(bytes);
-      if (segmentKey) {
-        try {
-          text = await decryptPremiumPlaylist(text, segmentKey);
-        } catch {
-          /* keep the original playlist */
-        }
+    for (let attempt = 1; attempt <= MAX_REGION_ATTEMPTS; attempt++) {
+      const requestHeaders = upstreamHeaders(session, fetchUrl);
+      if (!playlistMode && resumedBytes && resumedBytes.byteLength > 0) {
+        requestHeaders.range = `bytes=${resumedBytes.byteLength}-`;
       }
-      // Some edges occasionally answer with a stub media playlist first;
-      // refetch once and keep whichever playlist lists more media entries.
-      // Master playlists are exempt: a single variant line is normal there.
-      if (playlistMode && !/#EXT-X-STREAM-INF/i.test(text) && mediaLineCount(text) < 6) {
-        try {
-          const secondUrl = bustPlaylistUrl(fetchUrl);
-          const second = await ctx.fetchViaRegion(regionName, {
-            url: secondUrl,
-            method: "GET",
-            headers: upstreamHeaders(session, secondUrl),
-            timeoutMs: FETCH_TIMEOUT_MS,
-          });
-          if (second.meta.status >= 200 && second.meta.status < 300) {
-            const secondBytes = await readBytesWithLimit(second.response, MAX_MANIFEST_BYTES);
-            if (isManifestBytes(secondBytes)) {
-              const secondText = new TextDecoder("utf-8").decode(secondBytes);
-              if (mediaLineCount(secondText) > mediaLineCount(text)) {
-                text = secondText;
-                return {
-                  kind: "manifest",
-                  text,
-                  finalUrl: second.meta.upstreamUrl || secondUrl,
-                  region: regionName,
-                  colo,
-                  durationMs: second.meta.durationMs,
-                };
-              }
+
+      let result;
+      try {
+        result = await ctx.fetchViaRegion(region, {
+          url: fetchUrl,
+          method: "GET",
+          headers: requestHeaders,
+          timeoutMs: FETCH_TIMEOUT_MS,
+        });
+      } catch (error) {
+        regionFailure = { region, ok: false, error: errorMessage(error) };
+        if (attempt < MAX_REGION_ATTEMPTS) {
+          await sleep(RETRY_BACKOFF_MS * attempt);
+          continue;
+        }
+        break;
+      }
+
+      const status = result.meta.status;
+      if (status < 200 || status >= 300 || status === 204) {
+        await result.response.body?.cancel().catch(() => undefined);
+        const reason = status === 204 ? "Empty response (HTTP 204)" : `HTTP ${status}`;
+        regionFailure = attemptFromResult(result, false, reason);
+        if (status === 401 || status === 403) {
+          sawAuth = reason;
+          break;
+        }
+        if (TRANSIENT_STATUSES.has(status) && attempt < MAX_REGION_ATTEMPTS) {
+          await sleep(RETRY_BACKOFF_MS * attempt);
+          continue;
+        }
+        break;
+      }
+
+      let resumeBase: Uint8Array | null = playlistMode ? null : resumedBytes;
+      if (resumeBase && resumeBase.byteLength > 0) {
+        if (status === 206) {
+          const contentRange = result.response.headers.get("content-range") ?? "";
+          const match = /^bytes (\d+)-/.exec(contentRange.trim());
+          if (!match || Number(match[1]) !== resumeBase.byteLength) {
+            await result.response.body?.cancel().catch(() => undefined);
+            regionFailure = attemptFromResult(result, false, "Unexpected partial content range");
+            resumedBytes = null;
+            if (attempt < MAX_REGION_ATTEMPTS) {
+              await sleep(RETRY_BACKOFF_MS * attempt);
+              continue;
             }
-          } else {
-            await second.response.body?.cancel().catch(() => undefined);
+            break;
           }
-        } catch {
-          // Keep the first playlist.
+        } else {
+          // Origin ignored Range and sent a fresh complete response.
+          resumeBase = null;
+          resumedBytes = null;
         }
       }
-      return { kind: "manifest", text, finalUrl, region: regionName, colo, durationMs };
-    }
 
-    if (playlistMode && solverAvailable && looksLikeHtmlBytes(bytes)) {
-      attempts.push(attemptFromResult(result, false, "HTML response instead of HLS"));
-      continue;
-    }
+      const remainingLimit = playlistMode
+        ? MAX_MANIFEST_BYTES
+        : MAX_MEDIA_BYTES - (resumeBase?.byteLength ?? 0);
+      let newBytes: Uint8Array;
+      try {
+        newBytes = await readBytesWithLimit(
+          result.response,
+          remainingLimit,
+          playlistMode
+            ? { idleTimeoutMs: MANIFEST_IDLE_TIMEOUT_MS, totalTimeoutMs: MANIFEST_TOTAL_TIMEOUT_MS }
+            : { idleTimeoutMs: MEDIA_IDLE_TIMEOUT_MS, totalTimeoutMs: MEDIA_TOTAL_TIMEOUT_MS },
+        );
+      } catch (error) {
+        const partial = error instanceof SegmentReadError ? error.partial : new Uint8Array(0);
+        const retryable = !(error instanceof SegmentReadError) || error.retryable;
+        regionFailure = attemptFromResult(result, false, errorMessage(error));
+        if (retryable && !playlistMode && partial.byteLength > 0 && attempt < MAX_REGION_ATTEMPTS) {
+          resumedBytes = resumeBase ? combineBytes(resumeBase, partial) : partial;
+          if (resumedBytes.byteLength >= MAX_MEDIA_BYTES) {
+            regionFailure = attemptFromResult(result, false, "Upstream response is larger than 16384 KB");
+            break;
+          }
+          await sleep(RETRY_BACKOFF_MS * attempt);
+          continue;
+        }
+        if (retryable && attempt < MAX_REGION_ATTEMPTS) {
+          await sleep(RETRY_BACKOFF_MS * attempt);
+          continue;
+        }
+        break;
+      }
 
-    const ts = await unwrapWebpMpegTs(bytes);
-    if (ts) {
+      const bytes = resumeBase ? combineBytes(resumeBase, newBytes) : newBytes;
+      if (bytes.byteLength > MAX_MEDIA_BYTES && !playlistMode) {
+        regionFailure = attemptFromResult(result, false, "Upstream response is larger than 16384 KB");
+        break;
+      }
+
+      const regionName = result.meta.region;
+      const colo = result.meta.colo || "";
+      const durationMs = result.meta.durationMs;
+      const finalUrl = result.meta.upstreamUrl || fetchUrl;
+      const contentType = result.response.headers.get("content-type");
+
+      if (isManifestBytes(bytes)) {
+        let text = new TextDecoder("utf-8").decode(bytes);
+        if (segmentKey) {
+          try {
+            text = await decryptPremiumPlaylist(text, segmentKey);
+          } catch {
+            /* keep the original playlist */
+          }
+        }
+        // Some edges occasionally answer with a stub media playlist first;
+        // refetch once and keep whichever playlist lists more media entries.
+        // Master playlists are exempt: a single variant line is normal there.
+        if (playlistMode && !/#EXT-X-STREAM-INF/i.test(text) && mediaLineCount(text) < 6) {
+          try {
+            const secondUrl = bustPlaylistUrl(fetchUrl);
+            const second = await ctx.fetchViaRegion(regionName, {
+              url: secondUrl,
+              method: "GET",
+              headers: upstreamHeaders(session, secondUrl),
+              timeoutMs: FETCH_TIMEOUT_MS,
+            });
+            if (second.meta.status >= 200 && second.meta.status < 300) {
+              const secondBytes = await readBytesWithLimit(second.response, MAX_MANIFEST_BYTES, {
+                idleTimeoutMs: MANIFEST_IDLE_TIMEOUT_MS,
+                totalTimeoutMs: MANIFEST_TOTAL_TIMEOUT_MS,
+              });
+              if (isManifestBytes(secondBytes)) {
+                const secondText = new TextDecoder("utf-8").decode(secondBytes);
+                if (mediaLineCount(secondText) > mediaLineCount(text)) {
+                  text = secondText;
+                  return {
+                    kind: "manifest",
+                    text,
+                    finalUrl: second.meta.upstreamUrl || secondUrl,
+                    region: regionName,
+                    colo,
+                    durationMs: second.meta.durationMs,
+                  };
+                }
+              }
+            } else {
+              await second.response.body?.cancel().catch(() => undefined);
+            }
+          } catch {
+            // Keep the first playlist.
+          }
+        }
+        return { kind: "manifest", text, finalUrl, region: regionName, colo, durationMs };
+      }
+
+      if (playlistMode && solverAvailable && looksLikeHtmlBytes(bytes)) {
+        regionFailure = attemptFromResult(result, false, "HTML response instead of HLS");
+        break;
+      }
+
+      const ts = await unwrapWebpMpegTs(bytes);
+      if (ts) {
+        return {
+          kind: "media",
+          bytes: ts,
+          contentType: "video/mp2t",
+          region: regionName,
+          colo,
+          durationMs,
+          streamKind: "mpegts",
+        };
+      }
+      if (bytes[0] === 0x89) {
+        regionFailure = attemptFromResult(result, false, "PNG unwrap failed");
+        break;
+      }
+      const streamKind = mediaKindFor(finalUrl, contentType);
       return {
         kind: "media",
-        bytes: ts,
-        contentType: "video/mp2t",
+        bytes,
+        contentType: contentType || (streamKind === "mpegts" ? "video/mp2t" : "application/octet-stream"),
         region: regionName,
         colo,
         durationMs,
-        streamKind: "mpegts",
+        streamKind,
       };
     }
-    if (bytes[0] === 0x89) {
-      attempts.push(attemptFromResult(result, false, "PNG unwrap failed"));
-      continue;
-    }
-    const streamKind = mediaKindFor(finalUrl, contentType);
-    return {
-      kind: "media",
-      bytes,
-      contentType: contentType || (streamKind === "mpegts" ? "video/mp2t" : "application/octet-stream"),
-      region: regionName,
-      colo,
-      durationMs,
-      streamKind,
-    };
+
+    if (regionFailure) attempts.push(regionFailure);
   }
 
   if (solverAvailable) {
@@ -710,7 +877,12 @@ async function serveDirect(runtime: DaddyliveRuntime, session: LiveSession, targ
       await result.response.body?.cancel().catch(() => undefined);
       return new Response(null, { status: 200, headers });
     }
-    return new Response(result.response.body, { status: 200, headers });
+    const body = result.response.body
+      ? readAheadStream(result.response.body, {
+          limitBytes: readAheadLimitFor(result.response.headers.get("content-length")),
+        })
+      : null;
+    return new Response(body, { status: 200, headers });
   }
   return pluginTextResponse(
     attempts.length ? `Upstream request failed — ${formatAttempts(attempts)}` : "Upstream request failed",

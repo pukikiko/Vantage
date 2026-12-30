@@ -40,6 +40,7 @@ import {
   type RegionId,
 } from "./regions";
 import { buildSignedResourceUrl, verifyResourceSignature } from "./signing";
+import { readAheadLimitFor, readAheadStream } from "./streamBuffer";
 
 export type StreamKind = "hls" | "mpegts" | "video" | "audio" | "unknown";
 
@@ -291,6 +292,14 @@ export interface ResolveRequest {
   /** When false (HEAD / probe) response bodies are cancelled instead of returned. */
   wantBody: boolean;
   allowPrivate: boolean;
+  /** How many extra times to retry a single region after transient 5xx/429/network failures. */
+  transientRetries?: number;
+}
+
+const RETRYABLE_UPSTREAM_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+
+function retryDelay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
@@ -310,14 +319,38 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
   }
   if (finalOrder.length === 0) finalOrder.push("auto");
 
+  const maxRetries = Math.max(0, Math.min(request.transientRetries ?? 0, 3));
   for (const region of finalOrder) {
     let result: EgressResult | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        result = await fetchViaRegion(env, region, {
+          url: request.url,
+          method: "GET",
+          headers: request.headers,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Upstream request failed";
+        if (attempt < maxRetries) {
+          await retryDelay(200 * (attempt + 1));
+          result = null;
+          continue;
+        }
+        attempts.push({ region, ok: false, error: message });
+        result = null;
+        break;
+      }
+      const status = result.meta.status;
+      if (RETRYABLE_UPSTREAM_STATUSES.has(status) && attempt < maxRetries) {
+        await result.response.body?.cancel().catch(() => undefined);
+        await retryDelay(200 * (attempt + 1));
+        result = null;
+        continue;
+      }
+      break;
+    }
+    if (!result) continue;
     try {
-      result = await fetchViaRegion(env, region, {
-        url: request.url,
-        method: "GET",
-        headers: request.headers,
-      });
       const status = result.meta.status;
       if (status < 200 || status >= 300 || status === 204) {
         attempts.push(attemptFromResult(result, false, `HTTP ${status}`));
@@ -511,7 +544,10 @@ export async function buildProxyResponse(resource: ResolvedResource, context: Pr
   if (context.method === "HEAD") {
     return new Response(null, { status: resource.status, headers });
   }
-  return new Response(resource.body, { status: resource.status, headers });
+  const body = resource.body
+    ? readAheadStream(resource.body, { limitBytes: readAheadLimitFor(headers.get("content-length")) })
+    : null;
+  return new Response(body, { status: resource.status, headers });
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +719,7 @@ export async function handleFeedStreamRequest(
       headers,
       wantBody: method === "GET",
       allowPrivate,
+      transientRetries: 1,
     });
     return await buildProxyResponse(resource, {
       env,
@@ -795,6 +832,7 @@ export async function handleFeedResourceRequest(
       headers,
       wantBody: method === "GET",
       allowPrivate,
+      transientRetries: 2,
     });
     return await buildProxyResponse(resource, {
       env,

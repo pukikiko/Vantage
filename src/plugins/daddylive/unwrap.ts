@@ -2,6 +2,7 @@
 // daddylive-stream-resolver (src/proxy/unwrap-webp-ts.ts) to Worker-safe
 // Uint8Array + DecompressionStream implementations.
 import { base64ToBytes } from "./crypto";
+import { GIF_KERNEL_BASE64 } from "./gifKernel";
 
 const TPIX = new Uint8Array([84, 73, 75, 84, 73, 75, 80, 88]); // TIKTIKPX
 const TRAW = new Uint8Array([84, 73, 75, 84, 73, 75, 82, 65, 87]); // TIKTIKRAW
@@ -355,21 +356,31 @@ function startsWithAt(buf: Uint8Array, offset: number, marker: Uint8Array): bool
 }
 
 async function markerPayload(buf: Uint8Array, marker: Uint8Array): Promise<Uint8Array | null> {
-  for (let i = 0; i + marker.length < buf.length; i++) {
-    if (!startsWithAt(buf, i, marker)) continue;
-    if (marker === TSGZ) {
-      const ts = await gunzip(buf.subarray(i + marker.length));
-      return ts && ts.length && ts[0] === 0x47 ? ts : null;
+  // Use native Uint8Array.search for the first marker byte; scanning a multi-MB
+  // plain TS/MP4 segment byte-by-byte in JS was burning Worker CPU time.
+  const first = marker[0]!;
+  let from = 0;
+  while (from < buf.length) {
+    const i = buf.indexOf(first, from);
+    if (i < 0 || i + marker.length >= buf.length) return null;
+    if (startsWithAt(buf, i, marker)) {
+      if (marker === TSGZ) {
+        const ts = await gunzip(buf.subarray(i + marker.length));
+        return ts && ts.length && ts[0] === 0x47 ? ts : null;
+      }
+      const ts = buf.subarray(i + marker.length);
+      return ts.length && ts[0] === 0x47 ? ts : null;
     }
-    const ts = buf.subarray(i + marker.length);
-    return ts.length && ts[0] === 0x47 ? ts : null;
+    from = i + 1;
   }
   return null;
 }
 
 function scanTs(buf: Uint8Array): Uint8Array | null {
-  for (let i = 0; i + 188 < buf.length; i++) {
-    if (buf[i] === 0x47 && buf[i + 188] === 0x47) return buf.subarray(i);
+  let i = buf.indexOf(0x47);
+  while (i >= 0 && i + 188 < buf.length) {
+    if (buf[i + 188] === 0x47) return buf.subarray(i);
+    i = buf.indexOf(0x47, i + 1);
   }
   return null;
 }
@@ -517,6 +528,11 @@ function gifPixels(buf: Uint8Array): Uint8Array | null {
 
 async function unwrapGifTs(buf: Uint8Array): Promise<Uint8Array | null> {
   if (buf.length < 14 || ascii(buf, 0, 4) !== "GIF8") return null;
+  const parsed = parseGifForKernel(buf);
+  if (parsed) {
+    const fast = await unwrapGifKernel(buf, parsed);
+    if (fast !== undefined) return fast;
+  }
   const pixels = gifPixels(buf);
   if (!pixels) return null;
   // Undo the byte-stuffing used to keep palette indices valid: ff 01 -> ff,
@@ -548,7 +564,184 @@ async function unwrapGifTs(buf: Uint8Array): Promise<Uint8Array | null> {
   return ts && ts.length && ts[0] === 0x47 ? ts : null;
 }
 
+
+// ---------------------------------------------------------------------------
+// Fast WebAssembly GIF kernel
+// ---------------------------------------------------------------------------
+// Real DaddyLive TIKTIKGF segments are 512px-wide GIFs containing a gzipped
+// MPEG-TS payload encoded as palette indices with byte-stuffing. Decoding the
+// 2M+ LZW codes in JavaScript exceeds Worker CPU limits on some requests
+// (Cloudflare 503 / error 1102), so the hot decoder runs in a tiny WASM kernel
+// and falls back to the JS implementation only for unsupported variants.
+
+interface ParsedGifForKernel {
+  width: number;
+  height: number;
+  minCode: number;
+  palette: Uint8Array;
+  chunks: Array<{ offset: number; length: number }>;
+  total: number;
+}
+
+interface GifKernelExports {
+  memory: WebAssembly.Memory;
+  decode_gif: (
+    lzwOffset: number,
+    lzwLength: number,
+    paletteOffset: number,
+    width: number,
+    height: number,
+    minCode: number,
+    outOffset: number,
+    resultOffset: number,
+  ) => number;
+}
+
+const GIF_KERNEL_INPUT_OFFSET = 65536;
+let gifKernelPromise: Promise<GifKernelExports | null> | null = null;
+
+function getGifKernel(): Promise<GifKernelExports | null> {
+  if (!gifKernelPromise) {
+    gifKernelPromise = WebAssembly.instantiate(base64ToBytes(GIF_KERNEL_BASE64), {})
+      .then((result) => {
+        const source = result as unknown as { instance?: { exports?: WebAssembly.Exports }; exports?: WebAssembly.Exports };
+        const exports = (source.instance?.exports ?? source.exports) as unknown as Partial<GifKernelExports> | undefined;
+        if (!exports || typeof exports.decode_gif !== "function" || !(exports.memory instanceof WebAssembly.Memory)) {
+          return null;
+        }
+        return exports as GifKernelExports;
+      })
+      .catch(() => null);
+  }
+  return gifKernelPromise;
+}
+
+function parseGifForKernel(buf: Uint8Array): ParsedGifForKernel | null {
+  if (buf.length < 14 || ascii(buf, 0, 4) !== "GIF8") return null;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const flags = buf[10]!;
+  let pos = 13;
+  let globalTable: Uint8Array | null = null;
+  if (flags & 0x80) {
+    const size = 3 * (1 << ((flags & 7) + 1));
+    if (pos + size > buf.length) return null;
+    globalTable = buf.subarray(pos, pos + size);
+    pos += size;
+  }
+  while (pos < buf.length) {
+    const block = buf[pos++]!;
+    if (block === 0x3b) return null;
+    if (block === 0x21) {
+      if (pos >= buf.length) return null;
+      pos++;
+      while (pos < buf.length) {
+        const size = buf[pos++]!;
+        if (!size) break;
+        if (pos + size > buf.length) return null;
+        pos += size;
+      }
+      continue;
+    }
+    if (block !== 0x2c) return null;
+    if (pos + 9 > buf.length) return null;
+    const width = view.getUint16(pos + 4, true);
+    const height = view.getUint16(pos + 6, true);
+    const imageFlags = buf[pos + 8]!;
+    if (imageFlags & 0x40) return null; // interlaced GIFs use the JS fallback
+    pos += 9;
+    let table = globalTable;
+    if (imageFlags & 0x80) {
+      const size = 3 * (1 << ((imageFlags & 7) + 1));
+      if (pos + size > buf.length) return null;
+      table = buf.subarray(pos, pos + size);
+      pos += size;
+    }
+    if (!table || !width || !height) return null;
+    if (pos >= buf.length) return null;
+    const minCode = buf[pos++]!;
+    if (minCode < 2 || minCode > 11) return null;
+    const palette = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) palette[i] = i * 3 < table.length ? table[i * 3]! : 0;
+    const chunks: Array<{ offset: number; length: number }> = [];
+    let total = 0;
+    while (pos < buf.length) {
+      const size = buf[pos++]!;
+      if (!size) break;
+      if (pos + size > buf.length) return null;
+      chunks.push({ offset: pos, length: size });
+      total += size;
+      pos += size;
+    }
+    if (!chunks.length || total <= 0) return null;
+    return { width, height, minCode, palette, chunks, total };
+  }
+  return null;
+}
+
+/**
+ * Decode a TIKTIKGF GIF with the WASM kernel.
+ * Returns a TS payload, null when the GIF is valid but carries no payload, or
+ * undefined when the kernel cannot handle it and the JS fallback should run.
+ */
+async function unwrapGifKernel(buf: Uint8Array, parsed: ParsedGifForKernel): Promise<Uint8Array | null | undefined> {
+  const kernel = await getGifKernel();
+  if (!kernel) return undefined;
+  const maxOut = parsed.width * parsed.height;
+  if (maxOut <= 0 || maxOut > 64 * 1024 * 1024) return undefined;
+
+  const paletteOffset = GIF_KERNEL_INPUT_OFFSET + parsed.total;
+  const outOffset = (paletteOffset + 256 + 7) & ~7;
+  const neededPages = Math.ceil((outOffset + maxOut) / 65536);
+  try {
+    const currentPages = kernel.memory.buffer.byteLength / 65536;
+    if (currentPages < neededPages) kernel.memory.grow(neededPages - currentPages);
+  } catch {
+    return undefined;
+  }
+
+  const bytes = new Uint8Array(kernel.memory.buffer);
+  let offset = GIF_KERNEL_INPUT_OFFSET;
+  for (const chunk of parsed.chunks) {
+    bytes.set(buf.subarray(chunk.offset, chunk.offset + chunk.length), offset);
+    offset += chunk.length;
+  }
+  bytes.set(parsed.palette, paletteOffset);
+
+  let ok = 0;
+  try {
+    ok = kernel.decode_gif(
+      GIF_KERNEL_INPUT_OFFSET,
+      parsed.total,
+      paletteOffset,
+      parsed.width,
+      parsed.height,
+      parsed.minCode,
+      outOffset,
+      0,
+    );
+  } catch {
+    return undefined;
+  }
+  const result = new DataView(kernel.memory.buffer);
+  const status = result.getInt32(0, true);
+  if (!ok || status !== 0) {
+    // status 2 = truncated LZW (plain/invalid GIF), 5/6 = valid GIF without a
+    // TIKTIKGF payload. Other statuses indicate an unimplemented edge case.
+    if (status === 2 || status === 4 || status === 5 || status === 6) return null;
+    return undefined;
+  }
+  const markerOffset = result.getInt32(4, true);
+  const gzipLength = result.getInt32(8, true);
+  if (markerOffset < 0 || gzipLength <= 0 || markerOffset + 12 + gzipLength > maxOut) return null;
+  const compressed = new Uint8Array(gzipLength);
+  compressed.set(bytes.subarray(outOffset + markerOffset + 12, outOffset + markerOffset + 12 + gzipLength));
+  const ts = await gunzip(compressed);
+  return ts && ts.length && ts[0] === 0x47 ? ts : null;
+}
+
 export async function unwrapWebpMpegTs(buf: Uint8Array): Promise<Uint8Array | null> {
+  // Fast path for ordinary MPEG-TS segments: nothing to unwrap.
+  if (buf.length >= 188 && buf[0] === 0x47 && (buf.length < 376 || buf[188] === 0x47)) return buf;
   const candidates: Array<() => Promise<Uint8Array | null> | Uint8Array | null> = [
     () => webpExifTs(buf),
     () => pngIendTs(buf),

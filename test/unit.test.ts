@@ -18,6 +18,13 @@ import {
 } from "../src/m3u";
 import { renderLoginPage } from "../src/login";
 import {
+  READ_AHEAD_DEFAULT_BYTES,
+  READ_AHEAD_MAX_BYTES,
+  READ_AHEAD_MIN_BYTES,
+  readAheadLimitFor,
+  readAheadStream,
+} from "../src/streamBuffer";
+import {
   buildRegionOrder,
   isRegionId,
   normalizeFallbackRegions,
@@ -391,5 +398,46 @@ describe("URL + region validation", () => {
     expect(timingSafeEqualString("secret", "secret-longer")).toBe(false);
     expect(truncateUtf8("abcdefghij", 5)).toBe("abcde");
     expect(truncateUtf8("日本語テスト", 7)).toBe("日本");
+  });
+});
+
+describe("stream read-ahead buffer", () => {
+  it("sizes its buffer from the response length within safe bounds", () => {
+    expect(readAheadLimitFor(null)).toBe(READ_AHEAD_DEFAULT_BYTES);
+    expect(readAheadLimitFor("")).toBe(READ_AHEAD_DEFAULT_BYTES);
+    expect(readAheadLimitFor("1024")).toBe(READ_AHEAD_MIN_BYTES);
+    expect(readAheadLimitFor(String(1024 * 1024))).toBe(1024 * 1024);
+    expect(readAheadLimitFor(String(64 * 1024 * 1024))).toBe(READ_AHEAD_MAX_BYTES);
+  });
+
+  it("prefetches ahead and preserves every chunk in order", async () => {
+    let pulls = 0;
+    const source = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        if (pulls <= 4) {
+          const chunk = new Uint8Array(1024);
+          chunk[0] = pulls;
+          controller.enqueue(chunk);
+        } else {
+          controller.close();
+        }
+      },
+    });
+    const buffered = readAheadStream(source, { limitBytes: 2048 });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The pump should have read ahead up to its 2 KB budget before any read.
+    expect(pulls).toBeGreaterThanOrEqual(2);
+
+    const reader = buffered.getReader();
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const step = await reader.read();
+      if (step.done) break;
+      if (step.value) chunks.push(step.value);
+    }
+    expect(chunks).toHaveLength(4);
+    expect(chunks.map((chunk) => chunk[0])).toEqual([1, 2, 3, 4]);
+    expect(chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)).toBe(4096);
   });
 });
