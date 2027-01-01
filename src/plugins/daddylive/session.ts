@@ -278,12 +278,19 @@ function fromResolved(resolved: ResolvedStream, preferred: PlayerServer): LiveSe
   const meta = { ...resolved.meta, ...pathMeta(resolved.playableUrl, resolved.embedUrl) };
   if (resolved.playerUrl) meta.playerUrl = resolved.playerUrl;
   if (token) meta.token = decodeURIComponent(token);
+  // Matchora's edge accepts requests referred by its own embed origin; the
+  // generic "plus" player profile points at ehgembxe.cfd, which the edge
+  // rejects with HTTP 403.
+  const referer =
+    resolved.meta.family === "matchora"
+      ? resolved.embedUrl
+      : streamReferer(resolved.server, resolved.embedUrl);
   return {
     channelId: resolved.channelId,
     preferred,
     server: resolved.server,
     playableUrl: resolved.playableUrl,
-    referer: streamReferer(resolved.server, resolved.embedUrl),
+    referer,
     embedUrl: resolved.embedUrl,
     mimeType: resolved.mimeType,
     meta,

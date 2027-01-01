@@ -305,6 +305,30 @@ function isStubMedia(bytes: Uint8Array): boolean {
   return false;
 }
 
+/**
+ * Detect media playlists that cannot play: no segments, or only zero-duration
+ * fragments (for example a broken tiestep stream serving 0.000s EXTINF entries
+ * with discontinuity tags for every segment). Handing these to a player makes
+ * it sit in buffering forever, so treat them as a stale/broken source.
+ */
+function manifestDegeneracy(text: string): string | null {
+  if (/#EXT-X-STREAM-INF/i.test(text)) return null;
+  let durations = 0;
+  let maxDuration = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith("#EXTINF:")) continue;
+    const value = Number.parseFloat(line.slice("#EXTINF:".length));
+    if (Number.isFinite(value)) {
+      durations++;
+      if (value > maxDuration) maxDuration = value;
+    }
+  }
+  if (durations === 0) return "Upstream playlist has no playable segments";
+  if (maxDuration <= 0.05) return "Upstream playlist only contains zero-duration segments";
+  return null;
+}
+
 function upstreamHeaders(session: LiveSession, target: string): Record<string, string> {
   const rule = upstreamRuleFor(target);
   const headers: Record<string, string> = {
@@ -556,6 +580,8 @@ async function fetchResourceViaSolver(
         }
       }
       markSolverFetchRequired(fetchUrl);
+      const degeneracy = manifestDegeneracy(text);
+      if (degeneracy) return { kind: "stale", message: degeneracy };
       return {
         kind: "manifest",
         text,
@@ -755,7 +781,7 @@ async function fetchResource(
       const regionName = result.meta.region;
       const colo = result.meta.colo || "";
       const durationMs = result.meta.durationMs;
-      const finalUrl = result.meta.upstreamUrl || fetchUrl;
+      let finalUrl = result.meta.upstreamUrl || fetchUrl;
       const contentType = result.response.headers.get("content-type");
 
       if (isManifestBytes(bytes)) {
@@ -788,14 +814,7 @@ async function fetchResource(
                 const secondText = new TextDecoder("utf-8").decode(secondBytes);
                 if (mediaLineCount(secondText) > mediaLineCount(text)) {
                   text = secondText;
-                  return {
-                    kind: "manifest",
-                    text,
-                    finalUrl: second.meta.upstreamUrl || secondUrl,
-                    region: regionName,
-                    colo,
-                    durationMs: second.meta.durationMs,
-                  };
+                  finalUrl = second.meta.upstreamUrl || secondUrl;
                 }
               }
             } else {
@@ -805,6 +824,8 @@ async function fetchResource(
             // Keep the first playlist.
           }
         }
+        const degeneracy = manifestDegeneracy(text);
+        if (degeneracy) return { kind: "stale", message: degeneracy };
         return { kind: "manifest", text, finalUrl, region: regionName, colo, durationMs };
       }
 

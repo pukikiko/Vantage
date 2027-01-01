@@ -120,7 +120,7 @@ export function upstreamRuleFor(playableUrl: string): UpstreamRule {
   if (/tiktokcdn/i.test(host)) {
     return { refererMode: "omit", rewritePlaylist: true };
   }
-  if (/biboguv|matchora/i.test(host)) {
+  if (/biboguv|matchora|redoboj/i.test(host)) {
     return { refererMode: "required", rewritePlaylist: true };
   }
   if (/sytes\.net|ehgembxe/i.test(host)) {
