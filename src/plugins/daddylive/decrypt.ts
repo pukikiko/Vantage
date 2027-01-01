@@ -132,6 +132,10 @@ export function econfigPlayableUrl(config: EconfigStream): string {
 const ECONFIG_RE = /window\._econfig\s*=\s*'([^']+)'/;
 
 function extractTiestepEconfig(html: string): string | null {
+  // Cheap native substring checks first: these embed pages are large and most
+  // don't use a given extractor, so regex scans over the whole document are
+  // the main CPU cost during a player cascade.
+  if (!html.includes("_econfig")) return null;
   return html.match(ECONFIG_RE)?.[1] ?? null;
 }
 
@@ -168,6 +172,7 @@ const DED_EDGE_RE = /const\s+EDGE\s*=\s*"(https?:\/\/[^"\s]+)"/;
 const DED_CHANNEL_RE = /const\s+CHANNEL\s*=\s*"([^"\s]+)"/;
 
 export function extractDembedStream(html: string): DembedStream | null {
+  if (!html.includes("SRC") || !html.includes("EDGE") || !html.includes("CHANNEL")) return null;
   const playableUrl = html.match(DED_SRC_RE)?.[1];
   const edge = html.match(DED_EDGE_RE)?.[1];
   const slug = html.match(DED_CHANNEL_RE)?.[1];
@@ -188,6 +193,7 @@ function decodeXorArray(nums: number[], xor: number, sub: number): string {
 }
 
 export function deobfuscateXorScript(html: string): string | null {
+  if (!html.includes("var _")) return null;
   const epi = html.match(EPI_ARRAY_RE);
   if (epi) {
     return decodeXorArray(
@@ -206,6 +212,7 @@ export function deobfuscateXorScript(html: string): string | null {
 }
 
 function m3u8FromText(source: string): string | null {
+  if (!source.includes(".m3u8")) return null;
   const signed = source.match(/SIGNED_URL\s*=\s*"([^"]+\.m3u8[^"]*)"/)?.[1];
   if (signed) return signed;
   const fromVar = source.match(/url\s*=\s*"([^"]+\.m3u8[^"]*)"/)?.[1];
@@ -234,6 +241,7 @@ const HUB_ENCRYPTED_BLOCK_RE =
   /const ENCRYPTED_CONFIG = \{[\s\S]*?cipher:\s*'([^']+)'[\s\S]*?key:\s*'([^']+)'[\s\S]*?iv:\s*'([^']+)'/;
 
 export async function decryptHubConfigFromHtml(html: string): Promise<HubConfig | null> {
+  if (!html.includes("ENCRYPTED_CONFIG")) return null;
   const match = html.match(HUB_ENCRYPTED_BLOCK_RE);
   if (!match) return null;
   const [, cipher, key, iv] = match;
@@ -265,6 +273,7 @@ function unescapeJsonUrl(value: string): string {
 }
 
 export function extractLivelive24Webm(html: string): string | null {
+  if (!html.includes("/webm/")) return null;
   return html.match(LIVE24_SOURCE_RE)?.[1] ?? null;
 }
 
@@ -285,6 +294,7 @@ const WIDE_STREAM_URL_RE = /streamUrl:\s*"((?:\\\/|[^"])+)"/;
 const WIDE_EXPIRES_IN_RE = /tokenExpiresIn:\s*(\d+)/;
 
 export function extractWideiptvM3u8(html: string): string | null {
+  if (!html.includes("streamUrl")) return null;
   const raw = html.match(WIDE_STREAM_URL_RE)?.[1];
   if (!raw) return null;
   return raw.replace(/\\\//g, "/");
@@ -316,6 +326,7 @@ function decodeChunk(value: string): string {
 }
 
 export function extractCdnLiveTvM3u8(html: string): string | null {
+  if (!html.includes("atob(")) return null;
   const decoder = html.match(/function\s+(\w+)\(s\)\{[\s\S]{0,260}?atob\(s\)/)?.[1];
   if (!decoder) return null;
   const vars = new Map<string, string>();
@@ -357,6 +368,7 @@ export function extractCdnLiveTvMeta(playableUrl: string): Record<string, string
 const IGNITE_FN_RE = /player\.load\(\{source:\s*(\w+)\(\)/;
 
 export function extractIgniteShipM3u8(html: string): string | null {
+  if (!html.includes("player.load(")) return null;
   const fn = html.match(IGNITE_FN_RE)?.[1];
   if (!fn) return null;
   const body = html.match(new RegExp(`function ${fn}\\(\\)\\s*\\{([\\s\\S]*?)\\n\\s*\\}`))?.[1];
@@ -382,6 +394,7 @@ export interface ClapprConfig {
 }
 
 export function extractClapprConfig(html: string): ClapprConfig | null {
+  if (!html.includes("CONFIG")) return null;
   const raw = html.match(CLAPPR_CONFIG_RE)?.[1];
   if (!raw) return null;
   try {
@@ -407,6 +420,7 @@ const DADDY3_ATOB_RE = /atob\('([^']+)'\)/;
 const DADDY3_M3U8_RE = /https:\/\/[^"'`\s]+\/three\/secure\/[0-9a-f]{32}\/\d+\/premium\d+\/index\.m3u8/;
 
 export function extractDaddy3M3u8(html: string): string | null {
+  if (!html.includes("atob(") && !html.includes("three/secure")) return null;
   const b64 = html.match(DADDY3_ATOB_RE)?.[1];
   if (b64) {
     try {
@@ -472,6 +486,7 @@ const PP_RE = /PP\s*=\s*"([^"]+)"/;
 const CH_RE = /CH\s*=\s*"([^"]+)"/;
 
 export function extractMatchoraPass(html: string): string | null {
+  if (!html.includes("PP")) return null;
   return html.match(PP_RE)?.[1] ?? null;
 }
 
@@ -540,18 +555,17 @@ export async function extractMatchoraPlayable(
 }
 
 export function decodeEhgembxeScript(html: string): string | null {
-  const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
-  for (const match of scripts) {
-    const s = match[1]!;
-    const arrMatch = s.match(/var\s+(\w+)=\[([0-9,]+)\]/);
-    const keysMatch = s.match(/,\s*\w+=(\d+),\s*\w+=(\d+),/);
-    if (arrMatch && keysMatch) {
-      const nums = arrMatch[2]!.split(",").map(Number);
-      const xor = Number(keysMatch[1]);
-      const sub = Number(keysMatch[2]);
-      if (nums.length > 500) {
-        return nums.map((n) => String.fromCharCode(((n ^ xor) - sub + 256) % 256)).join("");
-      }
+  if (!html.includes("=[")) return null;
+  // Match the numeric array + two keys directly in the document instead of
+  // first extracting and slicing every <script> block (much less CPU/memory on
+  // large embed pages).
+  const re = /var\s+(\w+)=\[([0-9,]+)\],\s*\w+=(\d+),\s*\w+=(\d+),/g;
+  for (const match of html.matchAll(re)) {
+    const nums = match[2]!.split(",").map(Number);
+    if (nums.length > 500) {
+      const xor = Number(match[3]);
+      const sub = Number(match[4]);
+      return nums.map((n) => String.fromCharCode(((n ^ xor) - sub + 256) % 256)).join("");
     }
   }
   return null;

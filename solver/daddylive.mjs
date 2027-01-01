@@ -39,6 +39,46 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+function abortError() {
+  const error = new Error("request aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError();
+}
+
+function withAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Close a page as soon as the Worker request that started it is aborted. */
+function closePageOnAbort(signal, page) {
+  if (!signal) return () => {};
+  const onAbort = () => {
+    void page.close().catch(() => undefined);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  return () => signal.removeEventListener("abort", onAbort);
+}
+
 function isPlaylistTokenUrl(responseUrl, targetUrl) {
   let response;
   try {
@@ -57,6 +97,40 @@ function isPlaylistTokenUrl(responseUrl, targetUrl) {
 
 function contextKeyFor(pageUrl) {
   return `dlhd:${new URL(pageUrl).origin}`;
+}
+
+// Runs in every frame of the solver's DaddyLive browser context (including the
+// dembed iframe) and records what the page's own Turnstile widget reports.
+function installTurnstileObserver() {
+  if (window.__vantageTurnstile) return;
+  const state = { error: null, token: null };
+  window.__vantageTurnstile = state;
+  const hook = () => {
+    const turnstile = window.turnstile;
+    if (!turnstile || turnstile.__vantageHooked) return;
+    try {
+      turnstile.__vantageHooked = true;
+      const originalRender = turnstile.render.bind(turnstile);
+      turnstile.render = (container, params) => {
+        const patched = { ...(params || {}) };
+        const errorCallback = patched["error-callback"];
+        patched["error-callback"] = (code) => {
+          state.error = String(code);
+          return typeof errorCallback === "function" ? errorCallback(code) : undefined;
+        };
+        const callback = patched.callback;
+        patched.callback = (token) => {
+          state.token = String(token || "");
+          return typeof callback === "function" ? callback(token) : undefined;
+        };
+        return originalRender(container, patched);
+      };
+    } catch {
+      /* ignore */
+    }
+  };
+  const timer = setInterval(hook, 20);
+  setTimeout(() => clearInterval(timer), 60_000);
 }
 
 async function triggerPlayback(page) {
@@ -104,9 +178,14 @@ export async function solveDaddylivePlaylistToken(manager, params) {
   const pageUrl = validateHttpUrl(params.pageUrl, "pageUrl").toString();
   const targetUrl = validateHttpUrl(params.targetUrl, "targetUrl").toString();
   const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 35_000, 3_000), 90_000);
+  const signal = params.signal;
+  throwIfAborted(signal);
 
   const context = await manager.getSessionContext(contextKeyFor(pageUrl));
+  throwIfAborted(signal);
+  await context.addInitScript(installTurnstileObserver).catch(() => undefined);
   const page = await context.newPage();
+  const releaseAbort = closePageOnAbort(signal, page);
   let resolveToken;
   const tokenPromise = new Promise((resolve) => {
     resolveToken = resolve;
@@ -137,32 +216,65 @@ export async function solveDaddylivePlaylistToken(manager, params) {
     const startedAt = Date.now();
     let navError = null;
     try {
-      await page.goto(pageUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: Math.min(timeoutMs, 25_000),
-      });
+      await withAbort(
+        page.goto(pageUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: Math.min(timeoutMs, 25_000),
+        }),
+        signal,
+      );
     } catch (error) {
+      if (signal?.aborted) throw abortError();
       navError = error;
     }
+
+    const waitForToken = async (ms) => {
+      const until = Date.now() + Math.max(0, ms);
+      while (!captured && Date.now() < until) {
+        const left = Math.max(50, Math.min(1_000, until - Date.now()));
+        try {
+          await withAbort(withTimeout(tokenPromise, left), signal);
+        } catch (error) {
+          if (signal?.aborted) throw abortError();
+        }
+        if (captured) break;
+        // The widget usually lives in the dembed iframe, so inspect every
+        // frame's observer state rather than only the top document.
+        for (const frame of page.frames()) {
+          const code = await frame
+            .evaluate(() => (window.__vantageTurnstile && window.__vantageTurnstile.error) || "")
+            .catch(() => "");
+          if (code) {
+            throw new Error(`Turnstile challenge failed in the solver browser (error ${code})`);
+          }
+        }
+      }
+      return captured;
+    };
 
     let result = null;
     if (!captured) {
       try {
-        result = await withTimeout(tokenPromise, Math.max(2_000, timeoutMs - (Date.now() - startedAt)));
-      } catch {
-        /* try interacting with the player below */
+        await waitForToken(Math.max(2_000, timeoutMs - (Date.now() - startedAt)));
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("Turnstile challenge failed")) throw error;
+        if (signal?.aborted) throw abortError();
       }
     }
-    if (!result && !captured) {
-      await triggerPlayback(page);
+    if (!captured) {
+      await withAbort(triggerPlayback(page), signal).catch(() => undefined);
+      throwIfAborted(signal);
       try {
-        result = await withTimeout(tokenPromise, Math.min(12_000, Math.max(2_000, timeoutMs - (Date.now() - startedAt))));
-      } catch {
+        await waitForToken(Math.min(12_000, Math.max(2_000, timeoutMs - (Date.now() - startedAt))));
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("Turnstile challenge failed")) throw error;
+        if (signal?.aborted) throw abortError();
         /* report the failure below */
       }
     }
-    result = result || captured;
+    result = captured;
     if (!result) {
+      throwIfAborted(signal);
       const title = await page.title().catch(() => "");
       const snippet = await page
         .evaluate(() => (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 220))
@@ -204,6 +316,7 @@ export async function solveDaddylivePlaylistToken(manager, params) {
       solvedAt: new Date().toISOString(),
     };
   } finally {
+    releaseAbort();
     page.off("response", onResponse);
     await page.close().catch(() => undefined);
   }
@@ -309,7 +422,11 @@ export async function browserFetch(manager, params) {
   const url = validateHttpUrl(params.url, "url").toString();
   const pageUrl = params.pageUrl ? validateHttpUrl(params.pageUrl, "pageUrl").toString() : url;
   const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 20_000, 2_000), 60_000);
+  const deadline = Date.now() + timeoutMs;
+  const signal = params.signal;
+  throwIfAborted(signal);
   const context = await manager.getSessionContext(contextKeyFor(pageUrl));
+  throwIfAborted(signal);
 
   // 1) HTTP request from the solver host using the browser context's cookies
   //    and the supplied headers (browser UA/Referer/Origin). This is fastest
@@ -318,13 +435,18 @@ export async function browserFetch(manager, params) {
   const requestHeaders = filterExtraHeaders(params.headers);
   if (typeof params.referer === "string" && params.referer) requestHeaders.referer = params.referer;
   try {
-    const response = await context.request.get(url, {
-      headers: requestHeaders,
-      timeout: timeoutMs,
-      failOnStatusCode: false,
-      maxRedirects: 5,
-    });
-    const body = await response.body();
+    const remaining = Math.max(500, Math.min(timeoutMs, deadline - Date.now()));
+    const response = await withAbort(
+      context.request.get(url, {
+        headers: requestHeaders,
+        timeout: remaining,
+        failOnStatusCode: false,
+        maxRedirects: 5,
+      }),
+      signal,
+    );
+    const body = await withAbort(response.body(), signal);
+    if (signal?.aborted) throw abortError();
     const status = response.status();
     if (status >= 200 && status < 400) {
       const headers = await response.headers();
@@ -339,11 +461,18 @@ export async function browserFetch(manager, params) {
       };
     }
     // 4xx/5xx: give the real browser network stack a chance (TLS/JS checks).
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw abortError();
     /* fall through to the browser page fetch */
   }
 
+  throwIfAborted(signal);
+  // Keep the second strategy inside the same overall time budget rather than
+  // granting it a fresh full timeout.
+  const pageTimeoutMs = deadline - Date.now();
+  if (pageTimeoutMs < 500) throw new Error(`timed out after ${timeoutMs}ms`);
   const page = await context.newPage();
+  const releaseAbort = closePageOnAbort(signal, page);
   try {
     const extra = filterExtraHeaders(params.headers);
     delete extra.cookie;
@@ -355,7 +484,10 @@ export async function browserFetch(manager, params) {
     if (Object.keys(extra).length) await page.setExtraHTTPHeaders(extra).catch(() => undefined);
 
     const anchorOrigin = params.anchor === "referer" ? params.referer : url;
-    const result = await fetchViaPageScript(page, url, params.headers, timeoutMs, anchorOrigin, params.referer);
+    const result = await withAbort(
+      fetchViaPageScript(page, url, params.headers, pageTimeoutMs, anchorOrigin, params.referer),
+      signal,
+    );
     const userAgent = await page
       .evaluate(() => navigator.userAgent)
       .catch(() => undefined);
@@ -369,6 +501,7 @@ export async function browserFetch(manager, params) {
       cookies: dedupeCookies(cookies),
     };
   } finally {
+    releaseAbort();
     await page.close().catch(() => undefined);
   }
 }

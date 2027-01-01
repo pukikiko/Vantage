@@ -1,6 +1,7 @@
 // URL preparation helpers for DaddyLive playlists: dembed playlist tokens,
 // cache busting and token swapping. When the direct token endpoint is blocked
 // (Cloudflare Turnstile), the optional browser solver is used as a fallback.
+import type { Env } from "../../env";
 import { PluginUpstreamError } from "../kit";
 import { USER_AGENT } from "./config";
 import type { DaddyliveRuntime } from "./runtime";
@@ -28,7 +29,15 @@ interface TokenEntry {
 }
 
 const tokens = new Map<string, TokenEntry>();
-const inflight = new Map<string, Promise<DembedAccessResult>>();
+// Promise coalescing is only safe inside a single Worker request: a promise
+// created by another request's I/O context can never settle once that request
+// ends ("promise was created by a request that has since ended"). Track the
+// owning request and only reuse an in-flight mint within the same request.
+interface PendingMint {
+  owner: Request;
+  promise: Promise<DembedAccessResult>;
+}
+const inflight = new Map<string, PendingMint>();
 const directBlockedUntil = new Map<string, number>();
 const failureUntil = new Map<string, number>();
 const failureMessage = new Map<string, string>();
@@ -36,6 +45,58 @@ const failureMessage = new Map<string, string>();
 const DIRECT_BLOCK_MS = 5 * 60 * 1000;
 const NO_SOLVER_FAILURE_MS = 5 * 60 * 1000;
 const SOLVER_FAILURE_MS = 30 * 1000;
+// When the solver can't mint dembed tokens (Turnstile changed, solver browser
+// blocked, ...), stop paying the full solve timeout for every new channel for
+// a while and let the other player servers handle playback immediately. The
+// cooldown is shared through D1 so fresh isolates skip the doomed solve too.
+const TOKEN_MINT_COOLDOWN_MS = 60 * 1000;
+const TURNSTILE_REJECT_COOLDOWN_MS = 30 * 60 * 1000;
+const TOKEN_COOLDOWN_SETTING = "plugin:daddylive:token-cooldown:v1";
+const COOLDOWN_LOAD_TTL_MS = 15_000;
+let tokenMintCooldownUntil = 0;
+let tokenMintCooldownMessage = "";
+let cooldownLoadedAt = 0;
+
+/** True while the solver dembed token flow is known to be failing. */
+export function isDembedTokenCoolingDown(): boolean {
+  return Date.now() < tokenMintCooldownUntil;
+}
+
+/** Pull a still-active cooldown recorded by another isolate (at most every 15s). */
+export async function refreshTokenMintCooldown(env: Env): Promise<void> {
+  if (Date.now() - cooldownLoadedAt < COOLDOWN_LOAD_TTL_MS) return;
+  cooldownLoadedAt = Date.now();
+  if (Date.now() < tokenMintCooldownUntil) return;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+      .bind(TOKEN_COOLDOWN_SETTING)
+      .first<{ value: string }>();
+    if (!row?.value) return;
+    const parsed = JSON.parse(row.value) as { until?: unknown; message?: unknown };
+    if (typeof parsed.until === "number" && parsed.until > Date.now()) {
+      tokenMintCooldownUntil = parsed.until;
+      tokenMintCooldownMessage =
+        typeof parsed.message === "string" && parsed.message
+          ? parsed.message
+          : "dembed token solver cooling down after a recent failure";
+    }
+  } catch {
+    /* cooldown sharing is best effort */
+  }
+}
+
+async function persistTokenMintCooldown(env: Env): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+      .bind(TOKEN_COOLDOWN_SETTING, JSON.stringify({ until: tokenMintCooldownUntil, message: tokenMintCooldownMessage }))
+      .run();
+  } catch {
+    /* best effort */
+  }
+}
 
 /** Clear in-memory dembed token/solver caches (used by tests). */
 export function resetDaddyliveTokenCache(): void {
@@ -44,6 +105,9 @@ export function resetDaddyliveTokenCache(): void {
   directBlockedUntil.clear();
   failureUntil.clear();
   failureMessage.clear();
+  tokenMintCooldownUntil = 0;
+  tokenMintCooldownMessage = "";
+  cooldownLoadedAt = 0;
   resetSolverCache();
 }
 
@@ -154,6 +218,14 @@ async function mint(
   if (!solverEndpoint(runtime.ctx.env, runtime.ctx.allowPrivate)) {
     return rememberFailure(key, "dembed token required (Turnstile verification required)", NO_SOLVER_FAILURE_MS);
   }
+  await refreshTokenMintCooldown(runtime.ctx.env);
+  if (Date.now() < tokenMintCooldownUntil) {
+    return rememberFailure(
+      key,
+      tokenMintCooldownMessage || "dembed token solver cooling down after a recent failure",
+      SOLVER_FAILURE_MS,
+    );
+  }
 
   try {
     const solved = await solveDembedToken(runtime.ctx, {
@@ -176,8 +248,16 @@ async function mint(
     storeSuccess(key, access);
     return { access, error: null };
   } catch (error) {
-    const message = `dembed token solver failed (${errorMessage(error)})`.slice(0, 300);
+    const detail = errorMessage(error);
+    const message = `dembed token solver failed (${detail})`.slice(0, 300);
     console.warn(`DaddyLive token solver failed for ${slug}: ${message}`);
+    // A Turnstile rejection is deterministic for this browser environment, so
+    // cool down much longer than a transient transport/timeout failure. Other
+    // isolates read the D1 marker and skip straight to the fallback players.
+    const turnstileRejected = /turnstile/i.test(detail);
+    tokenMintCooldownUntil = Date.now() + (turnstileRejected ? TURNSTILE_REJECT_COOLDOWN_MS : TOKEN_MINT_COOLDOWN_MS);
+    tokenMintCooldownMessage = "dembed token solver cooling down after a recent failure";
+    await persistTokenMintCooldown(runtime.ctx.env);
     return rememberFailure(key, message, SOLVER_FAILURE_MS);
   }
 }
@@ -190,13 +270,14 @@ function runMint(
   referer: string,
   pageUrl?: string,
 ): Promise<DembedAccessResult> {
+  const owner = runtime.ctx.request;
   const pending = inflight.get(key);
-  if (pending) return pending;
+  if (pending && pending.owner === owner) return pending.promise;
   let promise: Promise<DembedAccessResult>;
   promise = mint(runtime, key, edge, slug, referer, pageUrl).finally(() => {
-    if (inflight.get(key) === promise) inflight.delete(key);
+    if (inflight.get(key)?.promise === promise) inflight.delete(key);
   });
-  inflight.set(key, promise);
+  inflight.set(key, { owner, promise });
   return promise;
 }
 

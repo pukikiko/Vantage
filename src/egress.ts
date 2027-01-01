@@ -100,6 +100,57 @@ export class EgressTransportError extends Error {
   }
 }
 
+/**
+ * Abort a streaming response body when the upstream stops sending data for
+ * `timeoutMs`. The connect timeout is cleared once headers arrive, so without
+ * this a half-open upstream connection would pin the relay and the player in a
+ * buffering state indefinitely. Retry/failover logic upstream then gets a
+ * concrete error it can react to.
+ */
+function withBodyIdleTimeout(
+  body: ReadableStream<Uint8Array> | null,
+  timeoutMs: number,
+): ReadableStream<Uint8Array> | null {
+  if (!body) return null;
+  const reader = body.getReader();
+  let finished = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (finished) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // The timer only runs while a read is actually outstanding. Backpressure
+      // from a slow viewer pauses pulls and must not count as an upstream stall.
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Upstream sent no data for ${Math.round(timeoutMs / 1000)}s`)),
+          timeoutMs,
+        );
+      });
+      let step: ReadableStreamReadResult<Uint8Array>;
+      try {
+        step = await Promise.race([reader.read(), timeout]);
+      } catch (error) {
+        finished = true;
+        void reader.cancel("upstream stalled").catch(() => undefined);
+        controller.error(error);
+        return;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (step.done) {
+        finished = true;
+        controller.close();
+        return;
+      }
+      if (step.value && step.value.byteLength > 0) controller.enqueue(step.value);
+    },
+    cancel(reason) {
+      finished = true;
+      return reader.cancel(reason).catch(() => undefined);
+    },
+  });
+}
+
 export class UpstreamFailure extends Error {
   attempts: EgressAttempt[];
 
@@ -190,7 +241,12 @@ export class Egress extends DurableObject<Env> {
       const colo = coloFromRay(upstream.headers.get("cf-ray"));
       if (colo) responseHeaders.set(META_COLO, colo);
 
-      return new Response(upstream.body, {
+      // Bodies must keep making progress after headers arrive. Give slow but
+      // live streams a generous window while failing truly stalled reads.
+      const idleTimeoutMs = Math.min(Math.max(timeoutMs, 8_000), 30_000);
+      const body = withBodyIdleTimeout(upstream.body, idleTimeoutMs);
+
+      return new Response(body, {
         status: upstream.status,
         statusText: upstream.statusText,
         headers: responseHeaders,
@@ -244,8 +300,9 @@ async function fetchDirect(region: RegionId, init: EgressRequest): Promise<Egres
   responseHeaders.delete("set-cookie");
   responseHeaders.delete("set-cookie2");
   const colo = coloFromRay(upstream.headers.get("cf-ray"));
+  const idleTimeoutMs = Math.min(Math.max(timeoutMs, 8_000), 30_000);
   return {
-    response: new Response(upstream.body, {
+    response: new Response(withBodyIdleTimeout(upstream.body, idleTimeoutMs), {
       status: upstream.status,
       statusText: upstream.statusText,
       headers: responseHeaders,
@@ -340,6 +397,7 @@ interface PoolCacheEntry extends PoolNode {
 }
 
 const poolCache = new WeakMap<D1Database, Map<string, PoolCacheEntry>>();
+const poolCandidatesCache = new WeakMap<D1Database, Map<string, { nodes: PoolNode[]; expiresAt: number }>>();
 const POOL_CACHE_TTL_MS = 60_000;
 
 function cachePoolNode(db: D1Database, region: RegionId, node: PoolNode): void {
@@ -412,23 +470,32 @@ async function probeViaNode(
   return { colo, country, latencyMs: result.meta.durationMs, node: nodeName };
 }
 
+async function listPoolNodesInDb(
+  env: Env,
+  hint: RegionHint,
+  targetCountry: string,
+  targetColos: string[],
+): Promise<PoolNode[]> {
+  const placeholders = targetColos.map(() => "?").join(", ");
+  const result = await env.DB.prepare(
+    `SELECT name, colo FROM egress_nodes
+     WHERE hint = ? AND status = 'ready' AND colo IN (${placeholders})
+     ORDER BY latency_ms ASC, shard ASC
+     LIMIT 16`,
+  )
+    .bind(hint, ...targetColos)
+    .all<{ name: string; colo: string }>();
+  return (result.results ?? []).map((row) => ({ name: row.name, colo: row.colo, country: targetCountry }));
+}
+
 async function findPoolNodeInDb(
   env: Env,
   hint: RegionHint,
   targetCountry: string,
   targetColos: string[],
 ): Promise<PoolNode | null> {
-  const placeholders = targetColos.map(() => "?").join(", ");
-  const row = await env.DB.prepare(
-    `SELECT name, colo FROM egress_nodes
-     WHERE hint = ? AND status = 'ready' AND colo IN (${placeholders})
-     ORDER BY latency_ms ASC, shard ASC
-     LIMIT 1`,
-  )
-    .bind(hint, ...targetColos)
-    .first<{ name: string; colo: string }>();
-  if (!row) return null;
-  return { name: row.name, colo: row.colo, country: targetCountry };
+  const nodes = await listPoolNodesInDb(env, hint, targetCountry, targetColos);
+  return nodes[0] ?? null;
 }
 
 /**
@@ -513,6 +580,39 @@ export async function resolvePoolNode(env: Env, region: RegionId): Promise<PoolN
   );
 }
 
+/**
+ * Ordered relay nodes verified in the target country: the cached/preferred
+ * node first, then the rest of the pool for failover when a single Durable
+ * Object can't reach the upstream.
+ */
+export async function resolvePoolCandidates(env: Env, region: RegionId): Promise<PoolNode[]> {
+  const info = getRegion(region);
+  const targetColos = info.targetColos;
+  if (!info.hint || !info.targetCountry || !targetColos?.length) {
+    throw new EgressTransportError(`${info.code} is not a country-targeted region`);
+  }
+  const memory = poolCandidatesCache.get(env.DB)?.get(region);
+  if (memory && memory.expiresAt > Date.now()) return memory.nodes;
+
+  const preferred = getCachedPoolNode(env.DB, region);
+  let nodes = await listPoolNodesInDb(env, info.hint, info.targetCountry, targetColos);
+  if (preferred) {
+    cachePoolNode(env.DB, region, preferred);
+    nodes = [preferred, ...nodes.filter((node) => node.name !== preferred.name)];
+  }
+  if (nodes.length === 0) {
+    const node = await resolvePoolNode(env, region);
+    nodes = [node];
+  }
+  let map = poolCandidatesCache.get(env.DB);
+  if (!map) {
+    map = new Map();
+    poolCandidatesCache.set(env.DB, map);
+  }
+  map.set(region, { nodes, expiresAt: Date.now() + POOL_CACHE_TTL_MS });
+  return nodes;
+}
+
 
 // ---------------------------------------------------------------------------
 // Origin-aware "auto" routing
@@ -535,11 +635,9 @@ const AUTO_PROBE_CANDIDATES: RegionHint[] = [...REGION_HINTS];
 const AUTO_ROUTE_KEY_PREFIX = "auto:route:v1:";
 
 const autoRouteMemory = new Map<D1Database, Map<string, AutoRouteEntry>>();
-const autoRouteInflight = new Map<D1Database, Map<string, Promise<AutoRouteEntry | null>>>();
 
 export function resetAutoRouteCache(): void {
   autoRouteMemory.clear();
-  autoRouteInflight.clear();
 }
 
 function isRegionHint(value: unknown): value is RegionHint {
@@ -685,27 +783,15 @@ async function resolveAutoRoute(env: Env, targetUrl: string, headers?: Record<st
     return fromDb;
   }
 
-  let inflight = autoRouteInflight.get(env.DB);
-  if (!inflight) {
-    inflight = new Map();
-    autoRouteInflight.set(env.DB, inflight);
+  // Do not coalesce probes across requests: a shared promise would be tied to
+  // whichever request started it and can never settle for later requests once
+  // that request ends. Duplicate probes only happen on a cold host cache.
+  const route = await probeAutoRoute(env, targetUrl, headers);
+  if (route) {
+    storeMemoryAutoRoute(env.DB, host, route);
+    await persistAutoRoute(env, host, route);
   }
-  const pending = inflight.get(host);
-  if (pending) return await pending;
-
-  const job = (async () => {
-    const route = await probeAutoRoute(env, targetUrl, headers);
-    if (route) {
-      storeMemoryAutoRoute(env.DB, host, route);
-      await persistAutoRoute(env, host, route);
-    }
-    return route;
-  })().finally(() => {
-    const map = autoRouteInflight.get(env.DB);
-    if (map?.get(host) === job) map.delete(host);
-  });
-  inflight.set(host, job);
-  return await job;
+  return route;
 }
 
 async function fetchViaAuto(env: Env, init: EgressRequest): Promise<EgressResult> {
@@ -714,25 +800,42 @@ async function fetchViaAuto(env: Env, init: EgressRequest): Promise<EgressResult
     return await fetchDirect("auto", init);
   }
 
+  const baseTimeoutMs = Math.min(Math.max(Number(init.timeoutMs) || UPSTREAM_CONNECT_TIMEOUT_MS, 1_000), 60_000);
+  // Bound the whole failover sequence: a dead origin that stalls every relay
+  // must not multiply the connect timeout by the candidate count.
+  const budgetMs = baseTimeoutMs + 3_000;
+  const startedAt = Date.now();
   let lastResult: EgressResult | null = null;
   let lastError: unknown = null;
   for (let index = 0; index < route.candidates.length; index++) {
     const hint = route.candidates[index]!;
+    const remaining = budgetMs - (Date.now() - startedAt);
+    if (remaining < 1_000) break;
+    const attemptInit: EgressRequest = { ...init, timeoutMs: Math.min(baseTimeoutMs, remaining) };
     try {
-      const result = await fetchViaNode(env, `${FIXED_NODE_PREFIX}${hint}`, hint, "auto", init);
-      if (result.meta.status >= 500 && index < route.candidates.length - 1) {
-        await result.response.body?.cancel().catch(() => undefined);
-        lastResult = result;
-        continue;
-      }
-      return result;
+      const result = await fetchViaNode(env, `${FIXED_NODE_PREFIX}${hint}`, hint, "auto", attemptInit);
+      if (isOkStatus(result.meta.status) && result.meta.status !== 204) return result;
+      // Geo-blocked relays can answer 403/404/429 as well as 5xx. Remember the
+      // response and try the next candidate rather than surfacing it.
+      await result.response.body?.cancel().catch(() => undefined);
+      lastResult = result;
     } catch (error) {
+      /* transport failure: try the next candidate while budget remains */
       lastError = error;
-      if (index === route.candidates.length - 1) break;
     }
   }
   if (lastResult) return lastResult;
   if (lastError) {
+    // Relays all errored quickly (e.g. a relay node problem): try the direct
+    // edge if meaningful time is left in the budget.
+    const remaining = budgetMs - (Date.now() - startedAt);
+    if (remaining > 1_000) {
+      try {
+        return await fetchDirect("auto", { ...init, timeoutMs: Math.min(baseTimeoutMs, remaining) });
+      } catch {
+        /* fall through to the relay error */
+      }
+    }
     throw lastError instanceof Error ? lastError : new EgressTransportError("Auto relay failed");
   }
   return await fetchDirect("auto", init);
@@ -745,8 +848,33 @@ export async function fetchViaRegion(env: Env, region: RegionId, init: EgressReq
   if (!info.hint) return fetchDirect(region, init);
 
   if (info.targetCountry) {
-    const node = await resolvePoolNode(env, region);
-    return await fetchViaNode(env, node.name, info.hint, region, init, node.colo);
+    const candidates = await resolvePoolCandidates(env, region);
+    const baseTimeoutMs = Math.min(Math.max(Number(init.timeoutMs) || UPSTREAM_CONNECT_TIMEOUT_MS, 1_000), 60_000);
+    const budgetMs = baseTimeoutMs + 2_000;
+    const startedAt = Date.now();
+    let lastResult: EgressResult | null = null;
+    let lastError: unknown = null;
+    for (let index = 0; index < candidates.length; index++) {
+      const node = candidates[index]!;
+      const remaining = budgetMs - (Date.now() - startedAt);
+      if (remaining < 1_000) break;
+      const attemptInit: EgressRequest = { ...init, timeoutMs: Math.min(baseTimeoutMs, remaining) };
+      try {
+        const result = await fetchViaNode(env, node.name, info.hint, region, attemptInit, node.colo);
+        if (result.meta.status >= 500 && index < candidates.length - 1) {
+          await result.response.body?.cancel().catch(() => undefined);
+          lastResult = result;
+          continue;
+        }
+        return result;
+      } catch (error) {
+        lastError = error;
+        // A pinned pool node can become unreachable; the next verified node in
+        // the same country is a drop-in replacement while time remains.
+      }
+    }
+    if (lastResult) return lastResult;
+    throw lastError instanceof Error ? lastError : new EgressTransportError(`${info.code} relay failed`);
   }
 
   return await fetchViaNode(env, `${FIXED_NODE_PREFIX}${info.hint}`, info.hint, region, init);

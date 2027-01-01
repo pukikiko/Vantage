@@ -9,7 +9,7 @@ import {
 
 export const SESSION_COOKIE_NAME = "vantage_session";
 
-const keyCache = new Map<string, Promise<CryptoKey>>();
+const keyCache = new Map<string, CryptoKey>();
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -21,21 +21,20 @@ function getSessionSecret(env: Env): string {
   return env.SESSION_SECRET || env.SIGNING_SECRET || env.ADMIN_PASSWORD || "";
 }
 
-function getSessionKey(env: Env): Promise<CryptoKey> {
+async function getSessionKey(env: Env): Promise<CryptoKey> {
   const secret = getSessionSecret(env);
   const cacheKey = `session:${secret}`;
-  let pending = keyCache.get(cacheKey);
-  if (!pending) {
-    pending = crypto.subtle.importKey(
-      "raw",
-      encoder.encode(`vantage-session-v1:${secret}`),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"],
-    );
-    keyCache.set(cacheKey, pending);
-  }
-  return pending;
+  const cached = keyCache.get(cacheKey);
+  if (cached) return cached;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(`vantage-session-v1:${secret}`),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  keyCache.set(cacheKey, key);
+  return key;
 }
 
 export function passwordMatches(env: Env, candidate: unknown): boolean {

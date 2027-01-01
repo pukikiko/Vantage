@@ -6,8 +6,8 @@ import type { RegionId } from "./regions";
 // discovered inside a manifest fetched through the relay can be requested via
 // /r/..., which keeps the Worker from becoming an open forward proxy.
 
-const secretCache = new WeakMap<D1Database, Promise<string>>();
-const keyCache = new Map<string, Promise<CryptoKey>>();
+const secretCache = new WeakMap<D1Database, string>();
+const keyCache = new Map<string, CryptoKey>();
 
 async function loadOrCreateSecret(db: D1Database): Promise<string> {
   const existing = await db
@@ -26,29 +26,29 @@ async function loadOrCreateSecret(db: D1Database): Promise<string> {
   return row?.value ?? generated;
 }
 
-export function getSigningSecret(env: Env): Promise<string> {
-  if (env.SIGNING_SECRET) return Promise.resolve(env.SIGNING_SECRET);
-  let pending = secretCache.get(env.DB);
-  if (!pending) {
-    pending = loadOrCreateSecret(env.DB);
-    secretCache.set(env.DB, pending);
-  }
-  return pending;
+export async function getSigningSecret(env: Env): Promise<string> {
+  if (env.SIGNING_SECRET) return env.SIGNING_SECRET;
+  // Cache the resolved secret, not an in-flight promise: sharing a D1 promise
+  // across Worker requests can fail once the request that created it ends.
+  const cached = secretCache.get(env.DB);
+  if (cached) return cached;
+  const secret = await loadOrCreateSecret(env.DB);
+  secretCache.set(env.DB, secret);
+  return secret;
 }
 
-function getHmacKey(secret: string): Promise<CryptoKey> {
-  let pending = keyCache.get(secret);
-  if (!pending) {
-    pending = crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"],
-    );
-    keyCache.set(secret, pending);
-  }
-  return pending;
+async function getHmacKey(secret: string): Promise<CryptoKey> {
+  const cached = keyCache.get(secret);
+  if (cached) return cached;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  keyCache.set(secret, key);
+  return key;
 }
 
 function signaturePayload(playlistId: string, channelId: string, region: RegionId, targetUrl: string): Uint8Array {

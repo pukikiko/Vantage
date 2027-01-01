@@ -7,13 +7,35 @@ export function base64ToBinary(value: string): string {
 }
 
 export function base64ToBytes(value: string): Uint8Array {
-  const binary = base64ToBinary(value);
+  const cleaned = value.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  const padded = cleaned + "=".repeat((4 - (cleaned.length % 4)) % 4);
+  // Prefer the engine's native decoder when available: decoding multi-MB
+  // solver-relayed segments with a per-byte JS loop burns Worker CPU.
+  const nativeFromBase64 = (Uint8Array as unknown as { fromBase64?: (input: string) => Uint8Array }).fromBase64;
+  if (typeof nativeFromBase64 === "function") {
+    try {
+      return nativeFromBase64.call(Uint8Array, padded);
+    } catch {
+      /* fall back to atob below */
+    }
+  }
+  const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
+  const nativeToBase64 = (
+    Uint8Array.prototype as unknown as { toBase64?: (options?: { alphabet?: string }) => string }
+  ).toBase64;
+  if (typeof nativeToBase64 === "function") {
+    try {
+      return nativeToBase64.call(bytes, { alphabet: "base64" });
+    } catch {
+      /* fall back to chunked btoa below */
+    }
+  }
   let binary = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {

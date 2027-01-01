@@ -39,7 +39,13 @@ const REFRESH_LEAD_SEC = 45;
 const SESSION_MAX_STALE_MS = 12 * 60 * 60 * 1000;
 
 const sessionMemory = new Map<string, LiveSession>();
-const sessionInflight = new Map<string, Promise<LiveSession>>();
+// Coalesce refreshes only within the same Worker request. Sharing an in-flight
+// promise across requests can reference I/O from a request that has ended.
+interface PendingSession {
+  owner: Request;
+  promise: Promise<LiveSession>;
+}
+const sessionInflight = new Map<string, PendingSession>();
 
 /** Clear in-memory session caches (used by tests; D1 rows are separate). */
 export function resetDaddyliveSessionCache(): void {
@@ -140,13 +146,18 @@ export async function peekFreshSession(
   return isFresh(session) ? session : null;
 }
 
-function coalesceSession(key: string, work: () => Promise<LiveSession>): Promise<LiveSession> {
+function coalesceSession(
+  runtime: DaddyliveRuntime,
+  key: string,
+  work: () => Promise<LiveSession>,
+): Promise<LiveSession> {
+  const owner = runtime.ctx.request;
   const pending = sessionInflight.get(key);
-  if (pending) return pending;
+  if (pending && pending.owner === owner) return pending.promise;
   const job = work().finally(() => {
-    sessionInflight.delete(key);
+    if (sessionInflight.get(key)?.promise === job) sessionInflight.delete(key);
   });
-  sessionInflight.set(key, job);
+  sessionInflight.set(key, { owner, promise: job });
   return job;
 }
 
@@ -378,7 +389,7 @@ export async function forceRefreshSingle(runtime: DaddyliveRuntime, session: Liv
     const current = fresh && fresh.updatedAt >= session.updatedAt ? fresh : session;
     return await refreshExisting(runtime, channelId, preferred, current, false);
   };
-  return await coalesceSession(key, work);
+  return await coalesceSession(runtime, key, work);
 }
 
 /** Get a fresh session for /r/ child requests, refreshing only its own server. */
@@ -390,11 +401,18 @@ export async function ensureSessionSingle(
   const fresh = await peekFreshSession(runtime, channelId, preferred);
   if (fresh) return fresh;
   const key = sessionKey(channelId, preferred);
-  return await coalesceSession(key, async () => {
+  return await coalesceSession(runtime, key, async () => {
     const again = await peekFreshSession(runtime, channelId, preferred);
     if (again) return again;
     const existing = sessionMemory.get(key) ?? (await loadStoredSession(runtime.ctx.env, key));
-    return await refreshExisting(runtime, channelId, preferred, existing, false);
+    try {
+      return await refreshExisting(runtime, channelId, preferred, existing, false);
+    } catch (error) {
+      // The session's own player is no longer usable (expired signed URL,
+      // removed player server, ...). Fall back through the other player
+      // servers instead of failing the child segment/playlist request.
+      return await refreshExisting(runtime, channelId, preferred, existing, true);
+    }
   });
 }
 
@@ -406,7 +424,7 @@ export async function forceResolveForServer(
   server: PlayerServer,
 ): Promise<LiveSession> {
   const key = sessionKey(channelId, preferred);
-  return await coalesceSession(key, async () => {
+  return await coalesceSession(runtime, key, async () => {
     const existing = sessionMemory.get(key) ?? (await loadStoredSession(runtime.ctx.env, key));
     const usable = existing && existing.server === server ? existing : null;
     return await resolveForServer(runtime, channelId, preferred, server, usable);

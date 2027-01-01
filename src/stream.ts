@@ -297,9 +297,42 @@ export interface ResolveRequest {
 }
 
 const RETRYABLE_UPSTREAM_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+/** How long to wait for the first byte of a binary response before failing over. */
+const FIRST_BYTE_TIMEOUT_MS = 10_000;
 
 function retryDelay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function looksLikeHtmlBody(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return false;
+  const head = new TextDecoder("utf-8")
+    .decode(bytes.subarray(0, 512))
+    .replace(/^\uFEFF/, "")
+    .trimStart()
+    .toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith("<head") || head.startsWith("<body");
+}
+
+async function readFirstChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+): Promise<{ value: Uint8Array | null; done: boolean }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const step = await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Upstream stalled for ${Math.max(1, Math.round(timeoutMs / 1000))}s before sending data`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+    return { value: step.value && step.value.byteLength > 0 ? step.value : null, done: step.done };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
@@ -323,6 +356,7 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
   for (const region of finalOrder) {
     let result: EgressResult | null = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const attemptStarted = Date.now();
       try {
         result = await fetchViaRegion(env, region, {
           url: request.url,
@@ -331,7 +365,9 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : "Upstream request failed";
-        if (attempt < maxRetries) {
+        // Retrying a transport failure that already burned most of the
+        // connect timeout just doubles the wait for a dead origin.
+        if (attempt < maxRetries && Date.now() - attemptStarted < 7_000) {
           await retryDelay(200 * (attempt + 1));
           result = null;
           continue;
@@ -341,7 +377,7 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
         break;
       }
       const status = result.meta.status;
-      if (RETRYABLE_UPSTREAM_STATUSES.has(status) && attempt < maxRetries) {
+      if (RETRYABLE_UPSTREAM_STATUSES.has(status) && attempt < maxRetries && Date.now() - attemptStarted < 10_000) {
         await result.response.body?.cancel().catch(() => undefined);
         await retryDelay(200 * (attempt + 1));
         result = null;
@@ -386,14 +422,83 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
       }
 
       if (classification === "binary") {
+        const ct = normalizeContentType(contentType);
+        if (ct === "text/html" || ct === "application/xhtml+xml") {
+          attempts.push(attemptFromResult(result, false, "Origin returned an HTML page instead of media"));
+          await response.body?.cancel().catch(() => undefined);
+          continue;
+        }
+        if (response.headers.get("content-length") === "0") {
+          attempts.push(attemptFromResult(result, false, "Origin returned an empty response"));
+          await response.body?.cancel().catch(() => undefined);
+          continue;
+        }
         const kind = binaryStreamKind(upstreamUrl, contentType);
-        attempts.push(attemptFromResult(result, true));
         const meta = { ...result.meta, attempts };
         if (!request.wantBody) {
+          attempts.push(attemptFromResult(result, true));
           await response.body?.cancel().catch(() => undefined);
           return { type: "stream", body: null, reconstructed: false, headers: baseHeaders, status, kind, meta };
         }
-        return { type: "stream", body: response.body, reconstructed: false, headers: baseHeaders, status, kind, meta };
+        if (!response.body) {
+          attempts.push(attemptFromResult(result, true));
+          return { type: "stream", body: null, reconstructed: false, headers: baseHeaders, status, kind, meta };
+        }
+        // Wait for the first bytes before committing to this region. Some IPTV
+        // origins answer 200 with an empty body, an HTML error page, or a
+        // black-holed connection; failing over early is much more reliable
+        // than handing the player an empty segment/stream.
+        const reader = response.body.getReader();
+        try {
+          const first = await readFirstChunk(reader, FIRST_BYTE_TIMEOUT_MS);
+          const head = first.value ?? new Uint8Array(0);
+          if ((first.done && head.byteLength === 0) || looksLikeHtmlBody(head)) {
+            await reader.cancel().catch(() => undefined);
+            attempts.push(
+              attemptFromResult(
+                result,
+                false,
+                first.done && head.byteLength === 0
+                  ? "Origin returned an empty response"
+                  : "Origin returned an HTML page instead of media",
+              ),
+            );
+            continue;
+          }
+          const headers = baseHeaders;
+          if (headers.has("content-encoding") && headers.get("content-encoding") !== "identity") {
+            headers.delete("content-length");
+          }
+          headers.delete("content-encoding");
+          const stream = reconstructStream(
+            head.byteLength > 0 ? [head] : [],
+            first.done ? null : reader,
+            first.done,
+          );
+          attempts.push(attemptFromResult(result, true));
+          return {
+            type: "stream",
+            body: stream,
+            reconstructed: true,
+            headers,
+            status,
+            kind,
+            meta: { ...result.meta, attempts },
+          };
+        } catch (error) {
+          await reader.cancel().catch(() => undefined);
+          attempts.push(
+            attemptFromResult(result, false, error instanceof Error ? error.message : "Upstream body stalled"),
+          );
+          continue;
+        }
+      }
+
+      const ct = normalizeContentType(contentType);
+      if (ct === "text/html" || ct === "application/xhtml+xml") {
+        attempts.push(attemptFromResult(result, false, "Origin returned an HTML page instead of media"));
+        await response.body?.cancel().catch(() => undefined);
+        continue;
       }
 
       // Ambiguous content type and extension: peek at the first bytes. We must
@@ -431,6 +536,23 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
         };
       }
 
+      let peekedHead: Uint8Array = new Uint8Array(0);
+      for (const chunk of peeked.chunks) peekedHead = concatBytes(peekedHead, chunk);
+      const onlyHead = peekedHead.subarray(0, 512);
+      if ((peeked.done && peekedHead.byteLength === 0) || looksLikeHtmlBody(onlyHead)) {
+        await reader.cancel().catch(() => undefined);
+        attempts.push(
+          attemptFromResult(
+            result,
+            false,
+            peeked.done && peekedHead.byteLength === 0
+              ? "Origin returned an empty response"
+              : "Origin returned an HTML page instead of media",
+          ),
+        );
+        continue;
+      }
+
       const kind = binaryStreamKind(upstreamUrl, contentType);
       if (!request.wantBody) {
         await reader.cancel().catch(() => undefined);
@@ -446,11 +568,14 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
         };
       }
 
-      // We consumed part of the body through JS, so drop content-length and
-      // content-encoding: the body is now a freshly framed stream.
+      // We consumed part of the body through JS. The bytes are forwarded
+      // unchanged, so content-length stays valid unless the upstream encoding
+      // was removed.
       const headers = baseHeaders;
+      if (headers.has("content-encoding") && headers.get("content-encoding") !== "identity") {
+        headers.delete("content-length");
+      }
       headers.delete("content-encoding");
-      headers.delete("content-length");
       const stream = reconstructStream(peeked.chunks, peeked.reader, peeked.done);
       attempts.push(attemptFromResult(result, true));
       return {
@@ -535,7 +660,6 @@ export async function buildProxyResponse(resource: ResolvedResource, context: Pr
   const headers = applyProxyMeta(new Headers(resource.headers), meta, resource.kind);
   if (resource.reconstructed) {
     headers.delete("content-encoding");
-    headers.delete("content-length");
   }
   if (resource.kind === "mpegts" && !headers.has("content-type")) {
     headers.set("content-type", "video/mp2t");

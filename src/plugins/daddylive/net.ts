@@ -92,15 +92,22 @@ function refererFromHeaders(headers: Record<string, string> | undefined): string
 }
 
 function solvedFromFetch(fetched: SolverFetchResult): SolvedPage {
-  return {
+  const page: SolvedPage = {
     url: fetched.url,
     status: fetched.status,
     headers: fetched.headers,
     bytes: fetched.bytes,
-    text: fetched.text,
+    text: "",
     cookies: fetched.cookies,
     userAgent: fetched.userAgent,
   };
+  Object.defineProperty(page, "text", {
+    enumerable: true,
+    get() {
+      return new TextDecoder("utf-8").decode(fetched.bytes);
+    },
+  });
+  return page;
 }
 
 export function createResolveNetwork(carrier: FetchCarrier): ResolveNetwork {
@@ -145,13 +152,12 @@ export function createResolveNetwork(carrier: FetchCarrier): ResolveNetwork {
         binary: true,
         timeoutMs: SOLVER_PAGE_TIMEOUT_MS,
       });
-      if (
-        fetched.status >= 200 &&
-        fetched.status < 300 &&
-        !isCloudflareChallenge(fetched.status, fetched.headers, fetched.text)
-      ) {
-        markSolverFetchRequired(url);
-        return { kind: "solved", result: solvedFromFetch(fetched) };
+      if (fetched.status >= 200 && fetched.status < 300) {
+        const body = fetched.status === 403 || fetched.status === 429 || fetched.status === 503 ? fetched.text : "";
+        if (!isCloudflareChallenge(fetched.status, fetched.headers, body)) {
+          markSolverFetchRequired(url);
+          return { kind: "solved", result: solvedFromFetch(fetched) };
+        }
       }
     } catch {
       /* fall through to top-level navigation solve */

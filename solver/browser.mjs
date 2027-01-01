@@ -252,8 +252,13 @@ export class BrowserManager {
    * URL, wait for a Cloudflare/Turnstile interstitial to clear, then return the
    * response body, headers, cookies and user agent.
    */
-  async solvePageRequest({ url, headers, cookies, timeoutMs = 30_000 }) {
+  async solvePageRequest({ url, headers, cookies, timeoutMs = 30_000, signal }) {
+    if (signal?.aborted) throw new Error("request aborted");
     const context = await this.newStealthContext();
+    const onAbort = () => {
+      void context.close().catch(() => undefined);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
     try {
       await this.attachCookies(context, url, cookies);
       const headerCookie = headers && typeof headers === "object" ? headers.cookie || headers.Cookie : "";
@@ -282,13 +287,16 @@ export class BrowserManager {
       try {
         navResponse = await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
       } catch (error) {
+        if (signal?.aborted) throw new Error("request aborted");
         navError = error;
       }
+      if (signal?.aborted) throw new Error("request aborted");
       if (!mainResponse) mainResponse = navResponse;
 
       const deadline = startedAt + timeoutMs;
       let sawChallenge = false;
       for (;;) {
+        if (signal?.aborted) throw new Error("request aborted");
         const status = mainResponse ? mainResponse.status() : 0;
         const state = await page
           .evaluate(() => ({
@@ -378,6 +386,7 @@ export class BrowserManager {
         userAgent: userAgent || DEFAULT_UA,
       };
     } finally {
+      if (signal) signal.removeEventListener("abort", onAbort);
       await context.close().catch(() => undefined);
     }
   }

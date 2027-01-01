@@ -92,10 +92,14 @@ Missing/invalid auth returns `401`.
 ### `GET /health`
 
 ```json
-{ "status": "ok", "version": "1.0.0", "browser": "idle" }
+{ "status": "ok", "version": "1.0.0", "browser": "idle", "queue": { "active": 0, "waiting": 0, "maxConcurrency": 2 } }
 ```
 
-`browser` is `idle` (not launched yet), `starting`, `ready` or `closed`.
+`browser` is `idle` (not launched yet), `starting`, `ready` or `closed`. `queue` reports browser slots in use, queued commands and the concurrency limit.
+
+### `POST /relay` — raw binary relay
+
+Same request body as `daddylive.fetch` (`pageUrl`, `url`, `referer`, `headers`, `anchor`, `timeoutMs`), authenticated with the same bearer token. Instead of wrapping the body in base64 JSON, the response body is the raw upstream bytes with metadata in headers: `x-solver-status`, `x-solver-url` (URI-encoded final URL), `x-solver-content-type`, `x-solver-user-agent` and `x-solver-cookies` (URI-encoded JSON cookie array). The Worker uses this for media segments and binary pages so large payloads don't need expensive base64 decoding in the Worker runtime.
 
 ### `POST /v1` — `daddylive.playlistToken`
 
@@ -113,7 +117,10 @@ The solver opens `pageUrl` in a persistent browser context for its origin (so
 earlier Turnstile tickets/cookies are reused), lets the page's own player scripts
 run Turnstile and request its token, and captures the token response. If the
 player does not start automatically it clicks the player/video once and waits
-again.
+again. If the page's Turnstile widget reports an error (for example `600010` when
+Cloudflare rejects the automated browser), the command fails immediately instead
+of waiting out the full timeout, so the Worker can cascade to another player
+server.
 
 Solution:
 
@@ -197,7 +204,7 @@ interstitial/Turnstile widget to clear (or `maxTimeout`), and returns:
 | `SOLVER_TOKEN` | unset | Required bearer token for `/v1`. Strongly recommended; without it anyone who can reach the service can drive the browser. |
 | `SOLVER_HEADLESS` | `1` | `0` launches headed Chromium (use with `xvfb-run` if headless is detected). |
 | `SOLVER_NO_SANDBOX` | `1` | Passes `--no-sandbox` to Chromium (needed in most containers). Set to `0` to enable the sandbox. |
-| `SOLVER_MAX_CONCURRENCY` | `2` | Browser operations allowed at once; additional requests queue. |
+| `SOLVER_MAX_CONCURRENCY` | `2` | Browser operations allowed at once; additional requests queue (a queue wait is capped at 8 s and aborted client requests are dropped). |
 | `SOLVER_MAX_QUEUE` | `64` | Queued commands before replying `solver is busy`. |
 | `SOLVER_SESSION_TTL_MS` | `1200000` (20 min) | Idle TTL for per-origin browser contexts (keeps dembed tickets warm). |
 | `SOLVER_EXECUTABLE_PATH` | unset | Custom Chromium executable path (`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` also works). |

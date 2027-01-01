@@ -598,11 +598,15 @@ interface GifKernelExports {
 }
 
 const GIF_KERNEL_INPUT_OFFSET = 65536;
-let gifKernelPromise: Promise<GifKernelExports | null> | null = null;
+// Cache the resolved kernel, not an instantiation promise: promises created in
+// one Worker request must not be awaited by later requests.
+let gifKernel: GifKernelExports | null | undefined;
+let gifKernelLoading: Promise<GifKernelExports | null> | null = null;
 
-function getGifKernel(): Promise<GifKernelExports | null> {
-  if (!gifKernelPromise) {
-    gifKernelPromise = WebAssembly.instantiate(base64ToBytes(GIF_KERNEL_BASE64), {})
+async function getGifKernel(): Promise<GifKernelExports | null> {
+  if (gifKernel !== undefined) return gifKernel;
+  if (!gifKernelLoading) {
+    gifKernelLoading = WebAssembly.instantiate(base64ToBytes(GIF_KERNEL_BASE64), {})
       .then((result) => {
         const source = result as unknown as { instance?: { exports?: WebAssembly.Exports }; exports?: WebAssembly.Exports };
         const exports = (source.instance?.exports ?? source.exports) as unknown as Partial<GifKernelExports> | undefined;
@@ -611,9 +615,14 @@ function getGifKernel(): Promise<GifKernelExports | null> {
         }
         return exports as GifKernelExports;
       })
-      .catch(() => null);
+      .catch(() => null)
+      .finally(() => {
+        gifKernelLoading = null;
+      });
   }
-  return gifKernelPromise;
+  const loaded = await gifKernelLoading;
+  gifKernel = loaded;
+  return loaded;
 }
 
 function parseGifForKernel(buf: Uint8Array): ParsedGifForKernel | null {

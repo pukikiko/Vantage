@@ -658,6 +658,48 @@ describe("failover, refresh and playlist lifecycle", () => {
     expect(probe.data).toMatchObject({ ok: true, kind: "hls", region: "apac" });
   });
 
+  it("rejects HTML and zero-byte 200 media responses and fails over regions", async () => {
+    for (const [path, label] of [
+      ["/bad-binary/stream.ts", "GOODBIN"],
+      ["/empty-binary/stream.ts", "EMPTYBIN"],
+    ] as const) {
+      const created = await createTextPlaylist(
+        `#EXTM3U\n#EXTINF:-1,Bad Binary\n${UPSTREAM_ORIGIN}${path}\n`,
+        "weur",
+        { fallbackRegions: ["apac"], name: `Bad Binary ${label}` },
+      );
+      expect(created.res.status).toBe(201);
+      const { feedKey, id } = created.data.playlist;
+      const channel = (await getChannels(id)).data.items[0];
+      await resetUpstream();
+      const res = await fetchFeed(`/f/${feedKey}/s/${channel.id}?region=weur`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-proxy-region")).toBe("apac");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      expect(new TextDecoder().decode(bytes.slice(4, 4 + label.length))).toBe(label);
+      expect(await upstreamLog(path)).toHaveLength(2);
+    }
+  });
+
+  it("fails over across auto-route relay candidates when an edge answers 403", async () => {
+    const created = await createTextPlaylist(
+      `#EXTM3U\n#EXTINF:-1,Auto 403\n${UPSTREAM_ORIGIN}/forbidden-then-ok/stream.ts\n`,
+      "auto",
+      { name: "Auto 403" },
+    );
+    expect(created.res.status).toBe(201);
+    const { feedKey, id } = created.data.playlist;
+    const channel = (await getChannels(id)).data.items[0];
+    await resetUpstream();
+    const res = await fetchFeed(`/f/${feedKey}/s/${channel.id}?region=auto`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-proxy-region")).toBe("auto");
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(new TextDecoder().decode(bytes.slice(4, 10))).toBe("AUTOOK");
+    // Three relay candidates: two rejected with 403, the third succeeded.
+    expect(await upstreamLog("/forbidden-then-ok/stream.ts")).toHaveLength(3);
+  });
+
   it("updates settings, channel overrides, feed keys, refreshes and deletes playlists", async () => {
     const created = await createUrlPlaylist(`${UPSTREAM_ORIGIN}/switch/playlist.m3u`, "weur", {
       fallbackRegions: ["apac"],
@@ -1879,7 +1921,9 @@ describe("plugins (DaddyLive)", () => {
     const segUrls = extractProxyUrls(await res.text());
     expect(segUrls).toHaveLength(6);
     const playlistLogs = await upstreamLog("/cdn/retry/stream.m3u8");
-    expect(playlistLogs).toHaveLength(2);
+    // One rejection per auto-route relay candidate, then one success after the
+    // session refresh re-resolves the cached embed.
+    expect(playlistLogs).toHaveLength(4);
     // Initial full resolve + cached-embed refresh after the 403.
     expect(await upstreamLog("/stream/stream-106.php")).toHaveLength(1);
     expect(await upstreamLog("/embed/retry-106.html")).toHaveLength(2);
@@ -1975,9 +2019,10 @@ describe("plugins (DaddyLive)", () => {
     expect(segBytes[0]).toBe(0x47);
     expect(new TextDecoder().decode(segBytes.slice(4, 9))).toBe("SOLV1");
 
-    // Direct token mint was attempted once, then the solver minted a cached
+    // Direct token mint was attempted through each auto-route relay candidate
+    // (all rejected by the Turnstile gate), then the solver minted a cached
     // token carrying the segment key; master, variant and segment all relayed.
-    expect(await upstreamLog("/gated/api/playlist-token")).toHaveLength(1);
+    expect(await upstreamLog("/gated/api/playlist-token")).toHaveLength(3);
     const calls = await solverLog();
     const tokenCalls = calls.filter((call) => call.cmd === "daddylive.playlistToken");
     expect(tokenCalls).toHaveLength(1);
@@ -2007,7 +2052,9 @@ describe("plugins (DaddyLive)", () => {
     expect(challengeText).toContain("#EXTM3U");
     expect(challengeText).toContain("#EXT-X-TARGETDURATION");
     const playerLogs = await upstreamLog("/stream/stream-110.php");
-    expect(playerLogs).toHaveLength(2);
+    // Three direct auto-route relay candidates were rejected, then the solver
+    // raw fetch succeeded.
+    expect(playerLogs).toHaveLength(4);
     expect(playerLogs.filter((entry) => entry.headers["x-solver-fetch"] === "1")).toHaveLength(1);
     const afterCalls = await solverLog();
     const rawPageCalls = afterCalls.filter(
@@ -2041,7 +2088,9 @@ describe("plugins (DaddyLive)", () => {
     expect(new TextDecoder().decode(segBytes.slice(4, 9))).toBe("RELAY");
 
     const embedLogs = await upstreamLog("/embed/relay-111.html");
-    expect(embedLogs).toHaveLength(2);
+    // Three direct auto-route relay candidates were rejected, then the solver
+    // raw fetch succeeded.
+    expect(embedLogs).toHaveLength(4);
     expect(embedLogs.filter((entry) => entry.headers["x-solver-fetch"] === "1")).toHaveLength(1);
 
     const calls = (await solverLog()).filter((call) => call.cmd === "daddylive.fetch");

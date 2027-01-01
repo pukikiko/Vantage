@@ -669,6 +669,7 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
     return;
   }
   if (path === "/embed/retry-106.html") {
+    bump("retry-embed");
     send(res, 200, dlhdEconfigHtml(`${UPSTREAM_ORIGIN}/cdn/retry/stream.m3u8`), { "content-type": "text/html" });
     return;
   }
@@ -737,7 +738,10 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
     return;
   }
   if (path === "/cdn/retry/stream.m3u8") {
-    if (bump("retry-playlist") === 1) {
+    // Reject until the embed page has been loaded a second time (the session
+    // refresh path). The initial rejection is tried on every auto-route relay
+    // candidate before the plugin refreshes the session.
+    if ((counters.get("retry-embed") ?? 0) < 2) {
       send(res, 403, "forbidden", { "content-type": "text/plain" });
       return;
     }
@@ -933,6 +937,32 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
   }
   if (path === "/always-fail.m3u") {
     send(res, 503, "always down", { "content-type": "text/plain" });
+    return;
+  }
+  // Binary responses that lie about being playable media on the first attempt.
+  if (path === "/bad-binary/stream.ts") {
+    if (bump("bad-binary") === 1) {
+      send(res, 200, "<!doctype html><html><body>Blocked</body></html>", { "content-type": "text/html" });
+    } else {
+      sendMedia(req, res, tsBytes("GOODBIN"), "video/mp2t");
+    }
+    return;
+  }
+  if (path === "/empty-binary/stream.ts") {
+    if (bump("empty-binary") === 1) {
+      res.writeHead(200, { "content-type": "video/mp2t", "content-length": "0" });
+      res.end();
+    } else {
+      sendMedia(req, res, tsBytes("EMPTYBIN"), "video/mp2t");
+    }
+    return;
+  }
+  if (path === "/forbidden-then-ok/stream.ts") {
+    if (bump("forbidden-then-ok") <= 2) {
+      send(res, 403, "blocked", { "content-type": "text/plain" });
+    } else {
+      sendMedia(req, res, tsBytes("AUTOOK"), "video/mp2t");
+    }
     return;
   }
   if (path === "/empty.m3u") {

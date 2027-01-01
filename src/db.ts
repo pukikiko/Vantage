@@ -67,53 +67,42 @@ export const SCHEMA_STATEMENTS: string[] = [
 ];
 
 const schemaReady = new WeakSet<D1Database>();
-const schemaInflight = new WeakMap<D1Database, Promise<void>>();
 
 /**
  * Create tables on first use and apply additive column changes to existing
  * databases. Doing this lazily means a fresh deploy works immediately after
- * Wrangler provisions D1, without a separate migration step. Concurrent first
- * requests share one initialization promise so column migrations never race.
+ * Wrangler provisions D1, without a separate migration step. Initialization is
+ * idempotent so concurrent cold-start requests can safely each run it (D1 I/O
+ * promises must never be shared across separate Worker requests).
  */
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady.has(db)) return;
-  let pending = schemaInflight.get(db);
-  if (!pending) {
-    pending = initSchema(db).catch((error) => {
-      schemaInflight.delete(db);
-      throw error;
-    });
-    schemaInflight.set(db, pending);
+  await initSchema(db);
+  schemaReady.add(db);
+}
+
+async function ensureColumn(db: D1Database, table: string, column: string, definition: string): Promise<void> {
+  const columns = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+  if ((columns.results ?? []).some((item) => item.name === column)) return;
+  try {
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${definition}`).run();
+  } catch (error) {
+    // A concurrent request may have added the column between the check and the
+    // ALTER; that is success for our purposes.
+    const again = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+    if (!(again.results ?? []).some((item) => item.name === column)) throw error;
   }
-  await pending;
 }
 
 async function initSchema(db: D1Database): Promise<void> {
   await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
 
-  // Existing databases created before channel enable/disable need the column
-  // added in place. Existing channels default to enabled.
-  const columns = await db.prepare("PRAGMA table_info(channels)").all<{ name: string }>();
-  const hasEnabled = (columns.results ?? []).some((column) => column.name === "enabled");
-  if (!hasEnabled) {
-    await db.prepare("ALTER TABLE channels ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1").run();
-  }
-
-  // Plugin-backed playlists store their plugin id and JSON options on the
-  // playlist row. Additive columns keep existing databases working.
-  const playlistColumns = await db.prepare("PRAGMA table_info(playlists)").all<{ name: string }>();
-  const playlistColumnNames = new Set((playlistColumns.results ?? []).map((column) => column.name));
-  if (!playlistColumnNames.has("plugin_id")) {
-    await db.prepare("ALTER TABLE playlists ADD COLUMN plugin_id TEXT").run();
-  }
-  if (!playlistColumnNames.has("plugin_options")) {
-    await db.prepare("ALTER TABLE playlists ADD COLUMN plugin_options TEXT").run();
-  }
-  if (!playlistColumnNames.has("epg_urls")) {
-    await db.prepare("ALTER TABLE playlists ADD COLUMN epg_urls TEXT").run();
-  }
-
-  schemaReady.add(db);
+  // Existing databases created before channel enable/disable / plugin / EPG
+  // columns need the columns added in place. Existing channels default to enabled.
+  await ensureColumn(db, "channels", "enabled", "enabled INTEGER NOT NULL DEFAULT 1");
+  await ensureColumn(db, "playlists", "plugin_id", "plugin_id TEXT");
+  await ensureColumn(db, "playlists", "plugin_options", "plugin_options TEXT");
+  await ensureColumn(db, "playlists", "epg_urls", "epg_urls TEXT");
 }
 
 export function newId(prefix: string): string {

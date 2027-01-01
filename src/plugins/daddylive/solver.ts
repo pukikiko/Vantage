@@ -67,6 +67,27 @@ export interface SolverFetchParams {
 const SOLVER_CLEARANCE_TTL_MS = 30 * 60 * 1000;
 const SOLVER_REQUIRED_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_SOLVER_TIMEOUT_MS = 30_000;
+const SOLVER_COOLDOWN_MS = 20_000;
+
+// When the solver tunnel is down, overloaded, or every call times out, stop
+// sending new work for a short cooldown so each channel request fails fast
+// instead of waiting on its own full timeout.
+let solverCooldownUntil = 0;
+let solverCooldownReason = "";
+let solverRelayUnsupported = false;
+
+function openSolverCooldown(ms: number, reason: string): void {
+  const until = Date.now() + ms;
+  if (until > solverCooldownUntil) {
+    solverCooldownUntil = until;
+    solverCooldownReason = reason;
+  }
+}
+
+function solverCooldownError(): SolverError | null {
+  if (Date.now() >= solverCooldownUntil) return null;
+  return new SolverError(`solver temporarily unavailable (${solverCooldownReason || "recent failure"})`);
+}
 
 /** Resolve the configured solver endpoint. Private hosts need ALLOW_PRIVATE_HOSTS. */
 export function solverEndpoint(env: Env, allowPrivate: boolean): SolverEndpoint | null {
@@ -111,6 +132,8 @@ async function callSolver(
 ): Promise<Record<string, unknown>> {
   const endpoint = solverEndpoint(context.env, context.allowPrivate);
   if (!endpoint) throw new SolverError("No solver URL configured (set DADDYLIVE_SOLVER_URL)");
+  const cooldown = solverCooldownError();
+  if (cooldown) throw cooldown;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1_000, timeoutMs));
   const headers: Record<string, string> = {
@@ -129,9 +152,13 @@ async function callSolver(
     });
   } catch (error) {
     if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
-      throw new SolverError(`solver timed out after ${Math.round(timeoutMs / 1000)}s`);
+      const message = `solver timed out after ${Math.round(timeoutMs / 1000)}s`;
+      openSolverCooldown(SOLVER_COOLDOWN_MS, message);
+      throw new SolverError(message);
     }
-    throw new SolverError(`solver unreachable: ${errorMessage(error)}`);
+    const message = `solver unreachable: ${errorMessage(error)}`;
+    openSolverCooldown(SOLVER_COOLDOWN_MS, message);
+    throw new SolverError(message);
   } finally {
     clearTimeout(timer);
   }
@@ -140,11 +167,17 @@ async function callSolver(
   const parsed = parseSolverJson(raw);
   if (!response.ok) {
     const detail = typeof parsed?.message === "string" ? parsed.message : raw.slice(0, 160);
+    openSolverCooldown(SOLVER_COOLDOWN_MS, `solver HTTP ${response.status}`);
     throw new SolverError(`solver HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
   }
-  if (!parsed) throw new SolverError("solver returned an invalid JSON response");
+  if (!parsed) {
+    openSolverCooldown(SOLVER_COOLDOWN_MS, "solver returned an invalid response");
+    throw new SolverError("solver returned an invalid JSON response");
+  }
   if (parsed.status !== "ok") {
     const detail = typeof parsed.message === "string" && parsed.message ? parsed.message : "solver reported an error";
+    // "Solver is busy" is already bounded by the solver's queue-wait timeout;
+    // don't trip the isolate-wide circuit for a transient scheduling hiccup.
     throw new SolverError(detail.slice(0, 300));
   }
   const solution = parsed.solution;
@@ -283,6 +316,9 @@ export function isSolverFetchRequired(edgeUrl: string): boolean {
 export function resetSolverCache(): void {
   clearances.clear();
   solverRequiredEdges.clear();
+  solverCooldownUntil = 0;
+  solverCooldownReason = "";
+  solverRelayUnsupported = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -386,8 +422,131 @@ export async function solveDembedToken(
   };
 }
 
+function decodeHeaderValue(value: string | null): string {
+  if (!value) return "";
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Relay a binary fetch through the solver's raw `/relay` endpoint. Avoids
+ * base64-encoding and JSON-wrapping multi-MB media inside the Worker runtime,
+ * which is a major CPU cost on constrained Worker plans.
+ * Returns null when the solver deployment doesn't implement `/relay`.
+ */
+async function solverRelayFetch(
+  context: SolverContext,
+  params: SolverFetchParams,
+): Promise<SolverFetchResult | null> {
+  const endpoint = solverEndpoint(context.env, context.allowPrivate);
+  if (!endpoint) throw new SolverError("No solver URL configured (set DADDYLIVE_SOLVER_URL)");
+  const cooldown = solverCooldownError();
+  if (cooldown) throw cooldown;
+  const opTimeoutMs = Math.min(Math.max(params.timeoutMs ?? 20_000, 2_000), 60_000);
+  const timeoutMs = opTimeoutMs + 5_000;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "*/*",
+    "user-agent": "vantage-iptv-proxy/1.0 (daddylive-solver)",
+  };
+  if (endpoint.token) headers.authorization = `Bearer ${endpoint.token}`;
+  const baseUrl = endpoint.url.replace(/\/v1$/i, "").replace(/\/+$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/relay`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        pageUrl: params.pageUrl,
+        url: params.url,
+        referer: params.referer,
+        headers: params.headers ?? {},
+        anchor: params.anchor ?? "target",
+        timeoutMs: opTimeoutMs,
+      }),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    clearTimeout(timer);
+    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+      const message = `solver timed out after ${Math.round(timeoutMs / 1000)}s`;
+      openSolverCooldown(SOLVER_COOLDOWN_MS, message);
+      throw new SolverError(message);
+    }
+    const message = `solver unreachable: ${errorMessage(error)}`;
+    openSolverCooldown(SOLVER_COOLDOWN_MS, message);
+    throw new SolverError(message);
+  }
+  if (response.status === 404 || response.status === 405) {
+    clearTimeout(timer);
+    await response.body?.cancel().catch(() => undefined);
+    solverRelayUnsupported = true;
+    return null;
+  }
+  if (!response.ok) {
+    clearTimeout(timer);
+    const detail = (await response.text().catch(() => "")).slice(0, 160);
+    // HTTP 502 is the solver's own per-command failure (for example the target
+    // origin timed out in the browser); it doesn't mean the solver service is
+    // down, so don't trip the isolate-wide cooldown for every other stream.
+    if (response.status !== 502) {
+      openSolverCooldown(SOLVER_COOLDOWN_MS, `solver HTTP ${response.status}`);
+    }
+    throw new SolverError(`solver HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+  try {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const status = Number(response.headers.get("x-solver-status"));
+    if (!Number.isFinite(status) || status < 100) throw new SolverError("solver relay response was missing a status");
+    const finalUrl = decodeHeaderValue(response.headers.get("x-solver-url")) || params.url;
+    const userAgent = response.headers.get("x-solver-user-agent") || null;
+    const contentType = response.headers.get("x-solver-content-type") || "application/octet-stream";
+    let cookies: unknown = [];
+    const rawCookies = response.headers.get("x-solver-cookies");
+    if (rawCookies) {
+      try {
+        cookies = JSON.parse(decodeHeaderValue(rawCookies));
+      } catch {
+        cookies = [];
+      }
+    }
+    if (status >= 200 && status < 300) rememberClearance(finalUrl, cookies, userAgent);
+    const result: SolverFetchResult = {
+      url: finalUrl,
+      status,
+      headers: { "content-type": contentType },
+      bytes,
+      text: "",
+      userAgent,
+      cookies,
+    };
+    Object.defineProperty(result, "text", {
+      enumerable: true,
+      get() {
+        return new TextDecoder("utf-8").decode(bytes);
+      },
+    });
+    return result;
+  } catch (error) {
+    if (error instanceof SolverError) throw error;
+    openSolverCooldown(SOLVER_COOLDOWN_MS, "solver relay read failed");
+    throw new SolverError(`solver relay failed: ${errorMessage(error)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Fetch a URL (manifest or media) through the solver's browser session. */
 export async function solverFetch(context: SolverContext, params: SolverFetchParams): Promise<SolverFetchResult> {
+  if (params.binary && !solverRelayUnsupported) {
+    const relayed = await solverRelayFetch(context, params);
+    if (relayed) return relayed;
+  }
   const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 20_000, 2_000), 60_000);
   const solution = await callSolver(
     context,
@@ -427,13 +586,22 @@ export async function solverFetch(context: SolverContext, params: SolverFetchPar
   if (status >= 200 && status < 300) {
     rememberClearance(finalUrl, solution.cookies, userAgent);
   }
-  return {
+  const result: SolverFetchResult = {
     url: finalUrl,
     status,
     headers,
     bytes,
-    text: new TextDecoder("utf-8").decode(bytes),
+    // Decode lazily: binary segments can be megabytes and most callers never
+    // need a UTF-8 string view of them.
+    text: "",
     userAgent,
     cookies: solution.cookies,
   };
+  Object.defineProperty(result, "text", {
+    enumerable: true,
+    get() {
+      return new TextDecoder("utf-8").decode(bytes);
+    },
+  });
+  return result;
 }

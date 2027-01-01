@@ -31,6 +31,8 @@ import {
   dembedOf,
   dembedPlaylistAccess,
   invalidateDembedToken,
+  isDembedTokenCoolingDown,
+  refreshTokenMintCooldown,
   sameOrigin,
   swapToken,
   withDembedParams,
@@ -49,6 +51,9 @@ const MEDIA_TOTAL_TIMEOUT_MS = 35_000;
 const MANIFEST_IDLE_TIMEOUT_MS = 8_000;
 const MANIFEST_TOTAL_TIMEOUT_MS = 15_000;
 const TRANSIENT_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+// A first tune may cascade through several players. Bound the total work so a
+// slow solver or dead player host can't hold the request open for minutes.
+const PRIMARY_BUDGET_MS = 45_000;
 
 interface ChannelLocator {
   channelId: number;
@@ -70,6 +75,12 @@ function parseLocator(ctx: PluginStreamContext): ChannelLocator | null {
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
   return "Stream relay failed";
+}
+
+function reportPlayerError(server: PlayerServer, error: unknown): void {
+  const detail =
+    error instanceof Error ? `${error.name}: ${error.message} | ${(error.stack ?? "").slice(0, 500)}` : String(error);
+  console.warn(`DaddyLive player ${server} attempt failed: ${detail.slice(0, 900)}`);
 }
 
 function resolveErrorMessage(error: unknown, server: PlayerServer): string {
@@ -97,6 +108,7 @@ export async function handleDaddyliveStream(ctx: PluginStreamContext): Promise<R
       const session = await ensureSessionSingle(runtime, locator.channelId, locator.server);
       return await proxyWithSession(runtime, session, ctx.resource.targetUrl);
     }
+    await refreshTokenMintCooldown(ctx.env).catch(() => undefined);
     return await handlePrimary(runtime, locator);
   } catch (error) {
     console.error("DaddyLive plugin error:", error);
@@ -108,6 +120,7 @@ export async function handleDaddyliveStream(ctx: PluginStreamContext): Promise<R
 // duplicates (stream / watch / hub all resolve to the same Turnstile-gated
 // dembed edge, so they rarely add anything once one of them failed).
 const FALLBACK_ORDER: PlayerServer[] = ["cast", "plus", "casting", "player", "stream", "watch", "hub"];
+const DEMBED_SERVERS = new Set<PlayerServer>(["stream", "watch", "hub"]);
 
 interface PlayerFailure {
   server: PlayerServer;
@@ -134,29 +147,61 @@ async function handlePrimary(runtime: DaddyliveRuntime, locator: ChannelLocator)
   const { channelId, server: preferred } = locator;
   const tried = new Set<PlayerServer>();
   const failures: PlayerFailure[] = [];
+  const deadline = Date.now() + PRIMARY_BUDGET_MS;
 
+  // When a cached session is known to work, reuse it first. If it belongs to
+  // the dembed family while token minting is cooling down, demote it below the
+  // non-dembed fallbacks so playback doesn't wait on a doomed solve.
   const current = await peekFreshSession(runtime, channelId, preferred).catch(() => null);
   if (current) {
     tried.add(current.server);
-    const response = await proxyWithSession(runtime, current, null);
-    if (response.status < 400) return response;
-    failures.push({ server: current.server, error: await readErrorText(response) });
+    const currentIsDembed = current.meta.family === "dembed" || DEMBED_SERVERS.has(current.server);
+    if (!(currentIsDembed && isDembedTokenCoolingDown())) {
+      try {
+        const response = await proxyWithSession(runtime, current, null, deadline);
+        if (response.status < 400) return response;
+        failures.push({ server: current.server, error: await readErrorText(response) });
+      } catch (error) {
+        reportPlayerError(current.server, error);
+        failures.push({ server: current.server, error: resolveErrorMessage(error, current.server) });
+      }
+    } else {
+      failures.push({
+        server: current.server,
+        error: "dembed token solver cooling down after a recent failure",
+      });
+    }
   }
 
-  const ordered = [preferred, ...FALLBACK_ORDER.filter((item) => item !== preferred)];
+  const fallback = FALLBACK_ORDER.filter((item) => item !== preferred);
+  const ordered: PlayerServer[] =
+    isDembedTokenCoolingDown() && DEMBED_SERVERS.has(preferred)
+      ? [
+          ...fallback.filter((item) => !DEMBED_SERVERS.has(item)),
+          preferred,
+          ...fallback.filter((item) => DEMBED_SERVERS.has(item)),
+        ]
+      : [preferred, ...fallback];
   for (const server of ordered) {
     if (tried.has(server)) continue;
+    if (Date.now() >= deadline) break;
     tried.add(server);
     let session: LiveSession;
     try {
       session = await forceResolveForServer(runtime, channelId, preferred, server);
     } catch (error) {
+      reportPlayerError(server, error);
       failures.push({ server, error: resolveErrorMessage(error, server) });
       continue;
     }
-    const response = await proxyWithSession(runtime, session, null);
-    if (response.status < 400) return response;
-    failures.push({ server, error: await readErrorText(response) });
+    try {
+      const response = await proxyWithSession(runtime, session, null, deadline);
+      if (response.status < 400) return response;
+      failures.push({ server, error: await readErrorText(response) });
+    } catch (error) {
+      reportPlayerError(server, error);
+      failures.push({ server, error: resolveErrorMessage(error, server) });
+    }
   }
 
   return pluginTextResponse(formatPlayerFailures(channelId, failures), 502);
@@ -179,6 +224,7 @@ async function proxyWithSession(
   runtime: DaddyliveRuntime,
   session: LiveSession,
   childUrl: string | null,
+  deadline?: number,
 ): Promise<Response> {
   const primary = childUrl === null;
   let current = session;
@@ -193,6 +239,9 @@ async function proxyWithSession(
     const result = await fetchResource(runtime, current, target, primary);
     if (result.kind === "auth") {
       if (authRetried) return pluginTextResponse(result.message, 502);
+      if (deadline !== undefined && Date.now() >= deadline) {
+        return pluginTextResponse(result.message, 502);
+      }
       authRetried = true;
       const dembed = dembedOf(current);
       if (dembed) invalidateDembedToken(dembed.edge, dembed.slug);
@@ -508,6 +557,9 @@ async function fetchResourceViaSolver(
     if (solved.bytes[0] === 0x89) {
       return { kind: "error", message: "PNG unwrap failed" };
     }
+    if (looksLikeHtmlBytes(solved.bytes)) {
+      return { kind: "error", message: "Solver returned an HTML page instead of media" };
+    }
     const contentType = solved.headers["content-type"] ?? null;
     const streamKind = mediaKindFor(solved.url || fetchUrl, contentType);
     return {
@@ -569,6 +621,7 @@ async function fetchResource(
     let resumedBytes: Uint8Array | null = null;
 
     for (let attempt = 1; attempt <= MAX_REGION_ATTEMPTS; attempt++) {
+      const attemptStarted = Date.now();
       const requestHeaders = upstreamHeaders(session, fetchUrl);
       if (!playlistMode && resumedBytes && resumedBytes.byteLength > 0) {
         requestHeaders.range = `bytes=${resumedBytes.byteLength}-`;
@@ -584,7 +637,9 @@ async function fetchResource(
         });
       } catch (error) {
         regionFailure = { region, ok: false, error: errorMessage(error) };
-        if (attempt < MAX_REGION_ATTEMPTS) {
+        // Only retry connect/transport failures that failed quickly; a full
+        // connect timeout means the origin/host is dead for this route.
+        if (attempt < MAX_REGION_ATTEMPTS && Date.now() - attemptStarted < 10_000) {
           await sleep(RETRY_BACKOFF_MS * attempt);
           continue;
         }
@@ -654,7 +709,7 @@ async function fetchResource(
           await sleep(RETRY_BACKOFF_MS * attempt);
           continue;
         }
-        if (retryable && attempt < MAX_REGION_ATTEMPTS) {
+        if (retryable && attempt < MAX_REGION_ATTEMPTS && Date.now() - attemptStarted < 10_000) {
           await sleep(RETRY_BACKOFF_MS * attempt);
           continue;
         }
@@ -723,8 +778,11 @@ async function fetchResource(
         return { kind: "manifest", text, finalUrl, region: regionName, colo, durationMs };
       }
 
-      if (playlistMode && solverAvailable && looksLikeHtmlBytes(bytes)) {
-        regionFailure = attemptFromResult(result, false, "HTML response instead of HLS");
+      // An HTML page (Cloudflare challenge, error page, ...) is never playable
+      // media. Falling through hands a broken 200 to the player, so treat it as
+      // a failed attempt and let retries / solver fallback / other players run.
+      if (looksLikeHtmlBytes(bytes)) {
+        regionFailure = attemptFromResult(result, false, "HTML response instead of media");
         break;
       }
 

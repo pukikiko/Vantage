@@ -31,23 +31,74 @@ class Semaphore {
     this.queue = [];
   }
 
-  async acquire() {
+  get waiting() {
+    return this.queue.length;
+  }
+
+  /**
+   * Wait for a slot. Queued waiters can time out or cancel (Worker aborted the
+   * request) so abandoned requests never pile up and starve new work.
+   */
+  acquire({ signal, timeoutMs = 10_000 } = {}) {
+    if (signal?.aborted) return Promise.reject(new Error("request aborted"));
     if (this.active < this.limit) {
       this.active++;
-      return;
+      return Promise.resolve();
     }
-    if (this.queue.length >= this.maxQueue) throw new Error("Solver is busy; try again later");
-    await new Promise((resolve) => this.queue.push(resolve));
+    if (this.queue.length >= this.maxQueue) return Promise.reject(new Error("Solver is busy; try again later"));
+    return new Promise((resolve, reject) => {
+      const entry = { settled: false };
+      const cleanup = () => {
+        clearTimeout(entry.timer);
+        if (entry.onAbort) signal?.removeEventListener("abort", entry.onAbort);
+        const index = this.queue.indexOf(entry);
+        if (index >= 0) this.queue.splice(index, 1);
+      };
+      const settle = (fn, value) => {
+        if (entry.settled) return;
+        entry.settled = true;
+        cleanup();
+        fn(value);
+      };
+      entry.grant = () => settle(resolve);
+      entry.onAbort = () => settle(reject, new Error("request aborted"));
+      if (signal) signal.addEventListener("abort", entry.onAbort, { once: true });
+      entry.timer = setTimeout(
+        () => settle(reject, new Error("Solver is busy; queue wait timed out")),
+        Math.max(1_000, timeoutMs),
+      );
+      this.queue.push(entry);
+    });
   }
 
   release() {
-    const next = this.queue.shift();
-    if (next) next();
-    else this.active = Math.max(0, this.active - 1);
+    while (this.queue.length > 0) {
+      const next = this.queue.shift();
+      if (next.settled) continue;
+      next.grant();
+      return;
+    }
+    this.active = Math.max(0, this.active - 1);
   }
 }
 
 const semaphore = new Semaphore(MAX_CONCURRENCY, MAX_QUEUE);
+const MAX_QUEUE_WAIT_MS = 8_000;
+
+/** Acquire a browser slot within the request's total time budget. */
+async function acquireSlot(signal, deadlineAt, startedAt) {
+  const remaining = deadlineAt - Date.now();
+  if (remaining < 1_000) throw new Error("Solver is busy; try again later");
+  const waitMs = Math.max(1_000, Math.min(MAX_QUEUE_WAIT_MS, remaining - 1_000));
+  await semaphore.acquire({ signal, timeoutMs: waitMs });
+  const left = deadlineAt - Date.now();
+  if (left < 500) {
+    semaphore.release();
+    throw new Error("Solver is busy; try again later");
+  }
+  // Timeout for the browser operation itself, excluding queue wait.
+  return Math.max(1_000, deadlineAt - Date.now());
+}
 
 function sendJson(res, status, value) {
   const payload = Buffer.from(JSON.stringify(value), "utf8");
@@ -100,18 +151,20 @@ function timeoutFrom(body, fallback = 30_000) {
   return Math.min(Math.max(Math.round(value), 2_000), 90_000);
 }
 
-async function handleCommand(command, body) {
+async function handleCommand(command, body, signal, startedAt) {
   if (command === "request.get") {
     const url = typeof body.url === "string" ? body.url.trim() : "";
     if (!url) throw new Error("url is required");
     const timeoutMs = timeoutFrom(body, 30_000);
-    await semaphore.acquire();
+    const deadlineAt = startedAt + timeoutMs + 2_000;
+    await acquireSlot(signal, deadlineAt, startedAt);
     try {
       const result = await manager.solvePageRequest({
         url,
         headers: body.headers && typeof body.headers === "object" ? body.headers : {},
         cookies: body.cookies,
         timeoutMs,
+        signal,
       });
       const responseEncoding =
         body.responseEncoding === "base64" || body.binary === true ? "base64" : "text";
@@ -135,13 +188,15 @@ async function handleCommand(command, body) {
     const targetUrl = typeof body.targetUrl === "string" ? body.targetUrl.trim() : "";
     if (!pageUrl || !targetUrl) throw new Error("pageUrl and targetUrl are required");
     const timeoutMs = timeoutFrom(body, 35_000);
-    await semaphore.acquire();
+    const deadlineAt = startedAt + timeoutMs + 2_000;
+    const opTimeout = await acquireSlot(signal, deadlineAt, startedAt);
     try {
       return await solveDaddylivePlaylistToken(manager, {
         pageUrl,
         targetUrl,
         referer: typeof body.referer === "string" ? body.referer : undefined,
-        timeoutMs,
+        timeoutMs: opTimeout,
+        signal,
       });
     } finally {
       semaphore.release();
@@ -152,7 +207,8 @@ async function handleCommand(command, body) {
     const url = typeof body.url === "string" ? body.url.trim() : "";
     if (!url) throw new Error("url is required");
     const timeoutMs = timeoutFrom(body, 20_000);
-    await semaphore.acquire();
+    const deadlineAt = startedAt + timeoutMs + 2_000;
+    const opTimeout = await acquireSlot(signal, deadlineAt, startedAt);
     try {
       const result = await browserFetch(manager, {
         pageUrl: typeof body.pageUrl === "string" ? body.pageUrl : undefined,
@@ -161,7 +217,8 @@ async function handleCommand(command, body) {
         headers: body.headers && typeof body.headers === "object" ? body.headers : {},
         binary: body.binary === true,
         anchor: body.anchor === "referer" ? "referer" : "target",
-        timeoutMs,
+        timeoutMs: opTimeout,
+        signal,
       });
       return {
         url: result.url,
@@ -181,16 +238,28 @@ async function handleCommand(command, body) {
 }
 
 const server = createServer((req, res) => {
+  const controller = new AbortController();
+  let completed = false;
+  const abortIfDisconnected = () => {
+    if (!completed && !res.writableEnded) controller.abort();
+  };
+  req.on("aborted", abortIfDisconnected);
+  res.on("close", abortIfDisconnected);
   void (async () => {
     const url = new URL(req.url || "/", "http://localhost");
     const method = req.method || "GET";
 
     if (url.pathname === "/health") {
-      sendJson(res, 200, { status: "ok", version: VERSION, browser: manager.status() });
+      sendJson(res, 200, {
+        status: "ok",
+        version: VERSION,
+        browser: manager.status(),
+        queue: { active: semaphore.active, waiting: semaphore.waiting, maxConcurrency: MAX_CONCURRENCY },
+      });
       return;
     }
 
-    if (url.pathname !== "/v1") {
+    if (url.pathname !== "/v1" && url.pathname !== "/relay") {
       sendError(res, 404, "Not found");
       return;
     }
@@ -210,21 +279,76 @@ const server = createServer((req, res) => {
       sendError(res, 400, error instanceof Error ? error.message : "Invalid request body");
       return;
     }
-    const command = typeof body.cmd === "string" ? body.cmd : "";
     const startedAt = Date.now();
+    if (url.pathname === "/relay") {
+      // Raw binary relay: respond with the upstream bytes directly so the
+      // Worker doesn't have to base64-decode multi-MB segments in JSON.
+      const target = typeof body.url === "string" ? body.url.trim() : "";
+      if (!target) {
+        sendError(res, 400, "url is required");
+        return;
+      }
+      const timeoutMs = timeoutFrom(body, 20_000);
+      const deadlineAt = startedAt + timeoutMs + 2_000;
+      try {
+        const opTimeout = await acquireSlot(controller.signal, deadlineAt, startedAt);
+        try {
+          const result = await browserFetch(manager, {
+            pageUrl: typeof body.pageUrl === "string" ? body.pageUrl : undefined,
+            url: target,
+            referer: typeof body.referer === "string" ? body.referer : undefined,
+            headers: body.headers && typeof body.headers === "object" ? body.headers : {},
+            binary: true,
+            anchor: body.anchor === "referer" ? "referer" : "target",
+            timeoutMs: opTimeout,
+            signal: controller.signal,
+          });
+          if (res.destroyed) return;
+          completed = true;
+          const contentType =
+            result.headers["content-type"] || result.headers["Content-Type"] || "application/octet-stream";
+          const payload = Buffer.isBuffer(result.body) ? result.body : Buffer.from(result.body);
+          console.log(`[solver] relay ${result.status} ${payload.length}B ok in ${Date.now() - startedAt}ms`);
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "cache-control": "no-store",
+            "content-length": String(payload.length),
+            "x-solver-status": String(result.status),
+            "x-solver-url": encodeURIComponent(result.url || target),
+            "x-solver-content-type": String(contentType),
+            "x-solver-user-agent": result.userAgent || "",
+            "x-solver-cookies": encodeURIComponent(JSON.stringify(result.cookies || [])),
+          });
+          res.end(payload);
+        } finally {
+          semaphore.release();
+        }
+      } catch (error) {
+        completed = true;
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[solver] relay failed in ${Date.now() - startedAt}ms: ${message}`);
+        if (!res.destroyed) sendError(res, 502, message.slice(0, 500));
+      }
+      return;
+    }
+    const command = typeof body.cmd === "string" ? body.cmd : "";
     try {
-      const solution = await handleCommand(command, body);
+      const solution = await handleCommand(command, body, controller.signal, startedAt);
+      completed = true;
       console.log(`[solver] ${command} ok in ${Date.now() - startedAt}ms`);
-      sendJson(res, 200, { status: "ok", message: "Success", solution });
+      if (!res.destroyed) sendJson(res, 200, { status: "ok", message: "Success", solution });
     } catch (error) {
+      completed = true;
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[solver] ${command || "(missing cmd)"} failed in ${Date.now() - startedAt}ms: ${message}`);
-      sendJson(res, 200, { status: "error", message: message.slice(0, 500) });
+      if (!res.destroyed) sendJson(res, 200, { status: "error", message: message.slice(0, 500) });
     }
   })().catch((error) => {
     console.error("[solver] unhandled request error:", error);
-    if (!res.headersSent) sendError(res, 500, "Internal solver error");
-    else res.end();
+    if (!res.destroyed) {
+      if (!res.headersSent) sendError(res, 500, "Internal solver error");
+      else res.end();
+    }
   });
 });
 
