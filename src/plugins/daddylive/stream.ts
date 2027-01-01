@@ -22,6 +22,7 @@ import {
   ensureSessionSingle,
   forceRefreshSingle,
   forceResolveForServer,
+  invalidateSession,
   peekFreshSession,
   type LiveSession,
 } from "./session";
@@ -230,6 +231,7 @@ async function proxyWithSession(
   let current = session;
   let target = primary ? current.playableUrl : swapToken(current, childUrl!);
   let authRetried = false;
+  let staleRetried = false;
 
   for (;;) {
     if (primary && current.mimeType !== "application/x-mpegURL" && !/\.m3u8(\?|$)/i.test(target)) {
@@ -237,25 +239,34 @@ async function proxyWithSession(
     }
 
     const result = await fetchResource(runtime, current, target, primary);
-    if (result.kind === "auth") {
-      if (authRetried) return pluginTextResponse(result.message, 502);
+    if (result.kind === "auth" || result.kind === "stale") {
+      if (authRetried) {
+        if (result.kind === "stale") await invalidateSession(runtime, current.channelId, current.preferred);
+        return pluginTextResponse(result.message, 502);
+      }
       if (deadline !== undefined && Date.now() >= deadline) {
+        if (result.kind === "stale") await invalidateSession(runtime, current.channelId, current.preferred);
         return pluginTextResponse(result.message, 502);
       }
       authRetried = true;
+      if (result.kind === "stale") staleRetried = true;
       const dembed = dembedOf(current);
       if (dembed) invalidateDembedToken(dembed.edge, dembed.slug);
       let refreshed: LiveSession;
       try {
         refreshed = await forceRefreshSingle(runtime, current);
       } catch (error) {
+        if (result.kind === "stale") await invalidateSession(runtime, current.channelId, current.preferred);
         return pluginTextResponse(`Session refresh failed: ${errorMessage(error)}`, 502);
       }
       current = refreshed;
       target = primary ? current.playableUrl : swapToken(current, childUrl!);
       continue;
     }
-    if (result.kind === "error") return pluginTextResponse(result.message, 502);
+    if (result.kind === "error") {
+      if (staleRetried) await invalidateSession(runtime, current.channelId, current.preferred);
+      return pluginTextResponse(result.message, 502);
+    }
     return await buildResourceResponse(runtime, result);
   }
 }
@@ -279,7 +290,20 @@ type ResourceResult =
       streamKind: string;
     }
   | { kind: "auth"; message: string }
+  | { kind: "stale"; message: string }
   | { kind: "error"; message: string };
+
+/**
+ * Tiny MPEG-TS payloads are usually just PAT/PMT packets (for example 376
+ * bytes = two 188-byte packets) with no audio/video. Cached stream URLs can
+ * start serving these when they go stale; handing them to the player leaves it
+ * buffering forever, so treat them as a stale-session signal instead.
+ */
+function isStubMedia(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return true;
+  if (bytes[0] === 0x47 && bytes.byteLength < 188 * 3) return true;
+  return false;
+}
 
 function upstreamHeaders(session: LiveSession, target: string): Record<string, string> {
   const rule = upstreamRuleFor(target);
@@ -516,7 +540,7 @@ async function fetchResourceViaSolver(
     });
     const durationMs = Date.now() - startedAt;
     if (solved.status < 200 || solved.status >= 300) {
-      if (solved.status === 401 || solved.status === 403) {
+      if (solved.status === 401 || solved.status === 403 || (playlistMode && solved.status === 404)) {
         return { kind: "auth", message: `Upstream rejected the stream (HTTP ${solved.status})` };
       }
       return { kind: "error", message: `Upstream request failed via solver (HTTP ${solved.status})` };
@@ -544,6 +568,9 @@ async function fetchResourceViaSolver(
     markSolverFetchRequired(fetchUrl);
     const unwrapped = await unwrapWebpMpegTs(solved.bytes);
     if (unwrapped) {
+      if (isStubMedia(unwrapped)) {
+        return { kind: "stale", message: "Upstream returned an empty MPEG-TS segment" };
+      }
       return {
         kind: "media",
         bytes: unwrapped,
@@ -559,6 +586,9 @@ async function fetchResourceViaSolver(
     }
     if (looksLikeHtmlBytes(solved.bytes)) {
       return { kind: "error", message: "Solver returned an HTML page instead of media" };
+    }
+    if (isStubMedia(solved.bytes)) {
+      return { kind: "stale", message: "Upstream returned an empty media segment" };
     }
     const contentType = solved.headers["content-type"] ?? null;
     const streamKind = mediaKindFor(solved.url || fetchUrl, contentType);
@@ -651,7 +681,7 @@ async function fetchResource(
         await result.response.body?.cancel().catch(() => undefined);
         const reason = status === 204 ? "Empty response (HTTP 204)" : `HTTP ${status}`;
         regionFailure = attemptFromResult(result, false, reason);
-        if (status === 401 || status === 403) {
+        if (status === 401 || status === 403 || (playlistMode && status === 404)) {
           sawAuth = reason;
           break;
         }
@@ -788,6 +818,9 @@ async function fetchResource(
 
       const ts = await unwrapWebpMpegTs(bytes);
       if (ts) {
+        if (isStubMedia(ts)) {
+          return { kind: "stale", message: "Upstream returned an empty MPEG-TS segment" };
+        }
         return {
           kind: "media",
           bytes: ts,
@@ -801,6 +834,9 @@ async function fetchResource(
       if (bytes[0] === 0x89) {
         regionFailure = attemptFromResult(result, false, "PNG unwrap failed");
         break;
+      }
+      if (isStubMedia(bytes)) {
+        return { kind: "stale", message: "Upstream returned an empty media segment" };
       }
       const streamKind = mediaKindFor(finalUrl, contentType);
       return {

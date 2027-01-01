@@ -416,6 +416,28 @@ export async function ensureSessionSingle(
   });
 }
 
+/**
+ * Drop a cached session from memory and D1 so the next request re-resolves it.
+ * Used when an upstream expires a stream URL early (404) or keeps answering
+ * with empty/stub media segments.
+ */
+export async function invalidateSession(
+  runtime: DaddyliveRuntime,
+  channelId: number,
+  preferred: PlayerServer,
+): Promise<void> {
+  const key = sessionKey(channelId, preferred);
+  sessionMemory.delete(key);
+  sessionInflight.delete(key);
+  try {
+    await runtime.ctx.env.DB.prepare("DELETE FROM settings WHERE key = ?")
+      .bind(SESSION_KEY_PREFIX + key)
+      .run();
+  } catch {
+    /* best effort */
+  }
+}
+
 /** Force a fresh resolution for one specific player server (primary cascade). */
 export async function forceResolveForServer(
   runtime: DaddyliveRuntime,
