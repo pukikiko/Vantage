@@ -59,7 +59,8 @@ export function renderLoginPage(options: { configured: boolean }): string {
     --glass-bg-strong: rgba(255, 243, 239, 0.085);
     --glass-border-strong: rgba(255, 235, 228, 0.27);
     --glass-highlight: rgba(255, 255, 255, 0.14);
-    --hard-shadow: #FFC8BD;
+    --shadow-lift: 0 10px 24px rgba(0, 0, 0, 0.32), 0 2px 6px rgba(0, 0, 0, 0.24);
+    --shadow-lift-lg: 0 20px 44px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.26);
     --font-display: "Instrument Serif", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
     --font-body: "IBM Plex Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   }
@@ -87,7 +88,7 @@ export function renderLoginPage(options: { configured: boolean }): string {
     padding: 36px 32px 32px;
     border: 1px solid var(--glass-border-strong);
     background: var(--glass-bg-strong);
-    box-shadow: inset 0 1px 0 var(--glass-highlight), 0 24px 60px rgba(0, 0, 0, 0.36), 8px 8px 0 var(--accent);
+    box-shadow: inset 0 1px 0 var(--glass-highlight), var(--shadow-lift-lg);
     -webkit-backdrop-filter: blur(32px) saturate(150%);
     backdrop-filter: blur(32px) saturate(150%);
   }
@@ -169,10 +170,10 @@ export function renderLoginPage(options: { configured: boolean }): string {
   button[type="submit"]:hover:not(:disabled) {
     background: var(--accent-hover);
     border-color: var(--accent-hover);
-    transform: translate(-2px, -2px);
-    box-shadow: 4px 4px 0 var(--hard-shadow);
+    transform: scale(1.02);
+    box-shadow: var(--shadow-lift);
   }
-  button[type="submit"]:active:not(:disabled) { transform: none; box-shadow: none; }
+  button[type="submit"]:active:not(:disabled) { transform: scale(1); box-shadow: none; }
   button[type="submit"]:disabled { opacity: 0.55; cursor: wait; }
   .error {
     display: none;
@@ -196,7 +197,7 @@ export function renderLoginPage(options: { configured: boolean }): string {
     font-size: 11px;
   }
   @media (max-width: 420px) {
-    .card { padding: 28px 22px 24px; box-shadow: inset 0 1px 0 var(--glass-highlight), 0 24px 60px rgba(0, 0, 0, 0.36), 6px 6px 0 var(--accent); }
+    .card { padding: 28px 22px 24px; box-shadow: inset 0 1px 0 var(--glass-highlight), var(--shadow-lift-lg); }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }

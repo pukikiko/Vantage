@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/readme-banner.svg" alt="Vantage — Every stream. Right region. Region-aware IPTV proxy for Cloudflare Workers." width="100%">
+</p>
+
 # Vantage
 
 **Region-aware IPTV proxy for Cloudflare Workers.** Give Vantage M3U playlists and an egress region for each one; it fetches the playlists and relays every channel, HLS variant, segment, init map and encryption key through that region. It ships with a web dashboard, a built-in HLS / MPEG-TS player, EPG support and protected M3U URLs you can paste into VLC, TiviMate, IPTV Smarters, Kodi or any M3U-compatible player.
@@ -5,9 +9,7 @@
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-FA8072?style=flat-square&logo=cloudflare&logoColor=1B0B08)](https://workers.cloudflare.com/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Tests](https://img.shields.io/badge/tests-67%20passing-8FA98A?style=flat-square)](#tests)
-[![Design system](https://img.shields.io/badge/design-MFC%20Salmon%20Standard-FA8072?style=flat-square)](https://github.com/pukikiko/mfc-design-system)
-
-![Vantage dashboard — playlist relays, player M3U and EPG URLs, and the channel list](docs/screenshots/dashboard.png)
+[![Design system](https://img.shields.io/badge/design-MFC%20v1.2%20Salmon%20Standard-FA8072?style=flat-square)](https://github.com/pukikiko/mfc-design-system)
 
 ## Why Vantage?
 
@@ -28,43 +30,6 @@ Everything is private by default:
 - **Instance config export/import**: download a JSON snapshot of playlists, channels, enabled/region state, EPG sources and feed keys, and import it to restore or migrate an instance.
 - **Segment/key relays** are HMAC-signed URLs minted only while rewriting a manifest, so the Worker is not an open proxy.
 - **Public pages** (sign-in) contain no description of what the application does.
-
-## Screenshots
-
-The dashboard follows the [MFC Design System](https://github.com/pukikiko/mfc-design-system) — Instrument Serif italic headings, IBM Plex Mono UI text, frosted glass panes, square corners and Salmon `#FA8072` accents — with an **Ink** (dark) and **Paper** (light) theme.
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="docs/screenshots/player.png" alt="Built-in player relaying an HLS stream through the Japan region">
-      <br><sub><strong>Built-in player</strong> — hls.js / mpegts.js with region switching and live relay status.</sub>
-    </td>
-    <td width="50%">
-      <img src="docs/screenshots/regions.png" alt="Regions dialog probing every egress region for colo and latency">
-      <br><sub><strong>Regions probe</strong> — verifies the actual Cloudflare colo and latency for every relay.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="docs/screenshots/dashboard-paper.png" alt="Vantage dashboard in the light Paper theme">
-      <br><sub><strong>Paper theme</strong> — the alternate light palette, switchable from the top bar.</sub>
-    </td>
-    <td width="50%">
-      <img src="docs/screenshots/add-playlist.png" alt="Add playlist dialog with M3U URL, paste and plugin tabs">
-      <br><sub><strong>Add playlist</strong> — M3U URL, pasted M3U or plugin source, with region, EPG and failover options.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="docs/screenshots/sign-in.png" alt="Minimal Vantage sign-in page">
-      <br><sub><strong>Sign-in</strong> — deliberately generic and gated by ADMIN_PASSWORD.</sub>
-    </td>
-    <td width="50%">
-      <img src="docs/screenshots/mobile.png" alt="Vantage dashboard on a narrow mobile viewport">
-      <br><sub><strong>Responsive</strong> — sidebar playlists collapse into a horizontal strip on small screens.</sub>
-    </td>
-  </tr>
-</table>
 
 ## Contents
 
@@ -480,7 +445,7 @@ src/
     daddylive/     Built-in DaddyLive plugin (channels, decrypt, sessions, tokens, solver client, premium decrypt, HLS relay, unwrap, embedded GIF WASM kernel)
 solver/            Optional FlareSolverr-style Playwright solver service for DaddyLive (Docker + Node)
 public/            Dashboard (vanilla HTML/CSS/JS), MFC design tokens + fonts, vendored players
-docs/screenshots/  README screenshots
+docs/              README banner graphic
 migrations/        Optional explicit D1 migrations (runtime lazy schema matches them)
 test/              Unit + workerd integration tests and fake upstream
 scripts/           Vendor copy script + GIF WASM kernel source/build script
@@ -499,6 +464,6 @@ wrangler.jsonc     Worker config (assets gated via run_worker_first, DO + D1 bin
 
 ## Credits
 
-- UI styling follows the [MFC Design System — The Salmon Standard](https://github.com/pukikiko/mfc-design-system).
+- UI styling follows the [MFC Design System v1.2 — The Salmon Standard](https://github.com/pukikiko/mfc-design-system): Instrument Serif italic headings, IBM Plex Mono copy, frosted glass panes, 0px radius, Salmon `#FA8072` accents, soft shadows, braille loading and Ink / Paper themes.
 - Typefaces: **Instrument Serif** and **IBM Plex Mono** (SIL Open Font License 1.1); self-hosted in `public/fonts/` with their licence files.
 - Vendored browser libraries: [hls.js](https://github.com/video-dev/hls.js) and [mpegts.js](https://github.com/xqq/mpegts.js) (Apache-2.0); licence files are in `public/vendor/`.
