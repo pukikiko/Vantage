@@ -40,7 +40,6 @@ import {
   type RegionId,
 } from "./regions";
 import { buildSignedResourceUrl, verifyResourceSignature } from "./signing";
-import { readAheadLimitFor, readAheadStream } from "./streamBuffer";
 
 export type StreamKind = "hls" | "mpegts" | "video" | "audio" | "unknown";
 
@@ -114,11 +113,15 @@ export function classifyResource(url: string, contentType: string | null): Class
   const ct = normalizeContentType(contentType);
   const path = pathnameOf(url);
   if (ct.includes("mpegurl") || /\.(m3u8?|m3u)$/i.test(path)) return "manifest";
+  // HLS uses mpegurl types, never JSON; some packagers serve fMP4/TS segments
+  // with application/json and a .json suffix (e.g. iptv-org JP feeds). Treat
+  // those as binary so they can be relayed natively without sniffing.
   if (
     ct.startsWith("video/") ||
     ct.startsWith("audio/") ||
     ct.startsWith("image/") ||
     ct.startsWith("font/") ||
+    ct === "application/json" ||
     BINARY_EXT_RE.test(path)
   ) {
     return "binary";
@@ -294,6 +297,12 @@ export interface ResolveRequest {
   allowPrivate: boolean;
   /** How many extra times to retry a single region after transient 5xx/429/network failures. */
   transientRetries?: number;
+  /**
+   * Total body deadline for bounded sub-resources. Enables native body
+   * pass-through instead of the per-chunk idle wrapper, avoiding Worker CPU
+   * limit kills while streaming large HLS segments.
+   */
+  bodyTimeoutMs?: number;
 }
 
 const RETRYABLE_UPSTREAM_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -362,6 +371,7 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
           url: request.url,
           method: "GET",
           headers: request.headers,
+          ...(request.bodyTimeoutMs ? { bodyTimeoutMs: request.bodyTimeoutMs } : {}),
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : "Upstream request failed";
@@ -444,54 +454,26 @@ export async function resolveResource(env: Env, request: ResolveRequest): Promis
           attempts.push(attemptFromResult(result, true));
           return { type: "stream", body: null, reconstructed: false, headers: baseHeaders, status, kind, meta };
         }
-        // Wait for the first bytes before committing to this region. Some IPTV
-        // origins answer 200 with an empty body, an HTML error page, or a
-        // black-holed connection; failing over early is much more reliable
-        // than handing the player an empty segment/stream.
-        const reader = response.body.getReader();
-        try {
-          const first = await readFirstChunk(reader, FIRST_BYTE_TIMEOUT_MS);
-          const head = first.value ?? new Uint8Array(0);
-          if ((first.done && head.byteLength === 0) || looksLikeHtmlBody(head)) {
-            await reader.cancel().catch(() => undefined);
-            attempts.push(
-              attemptFromResult(
-                result,
-                false,
-                first.done && head.byteLength === 0
-                  ? "Origin returned an empty response"
-                  : "Origin returned an HTML page instead of media",
-              ),
-            );
-            continue;
-          }
-          const headers = baseHeaders;
-          if (headers.has("content-encoding") && headers.get("content-encoding") !== "identity") {
-            headers.delete("content-length");
-          }
-          headers.delete("content-encoding");
-          const stream = reconstructStream(
-            head.byteLength > 0 ? [head] : [],
-            first.done ? null : reader,
-            first.done,
-          );
-          attempts.push(attemptFromResult(result, true));
-          return {
-            type: "stream",
-            body: stream,
-            reconstructed: true,
-            headers,
-            status,
-            kind,
-            meta: { ...result.meta, attempts },
-          };
-        } catch (error) {
-          await reader.cancel().catch(() => undefined);
-          attempts.push(
-            attemptFromResult(result, false, error instanceof Error ? error.message : "Upstream body stalled"),
-          );
-          continue;
+        // Trusted media content types/extensions are passed straight through
+        // with zero JS stream wrappers. Wrapping every chunk in ReadableStream
+        // layers burns several ms of CPU per segment, which intermittently
+        // trips the Workers per-invocation CPU limit mid-stream (exactly what
+        // shows up as frozen video and periodic buffering in TiviMate).
+        const headers = baseHeaders;
+        if (headers.has("content-encoding") && headers.get("content-encoding") !== "identity") {
+          headers.delete("content-length");
         }
+        headers.delete("content-encoding");
+        attempts.push(attemptFromResult(result, true));
+        return {
+          type: "stream",
+          body: response.body,
+          reconstructed: false,
+          headers,
+          status,
+          kind,
+          meta: { ...result.meta, attempts },
+        };
       }
 
       const ct = normalizeContentType(contentType);
@@ -668,10 +650,10 @@ export async function buildProxyResponse(resource: ResolvedResource, context: Pr
   if (context.method === "HEAD") {
     return new Response(null, { status: resource.status, headers });
   }
-  const body = resource.body
-    ? readAheadStream(resource.body, { limitBytes: readAheadLimitFor(headers.get("content-length")) })
-    : null;
-  return new Response(body, { status: resource.status, headers });
+  // Stream the body untouched: the upstream body is already a native stream.
+  // Any extra JS ReadableStream wrapper per chunk costs CPU on every segment
+  // and can push long media responses over the Worker CPU limit.
+  return new Response(resource.body, { status: resource.status, headers });
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +939,7 @@ export async function handleFeedResourceRequest(
       wantBody: method === "GET",
       allowPrivate,
       transientRetries: 2,
+      bodyTimeoutMs: 45_000,
     });
     return await buildProxyResponse(resource, {
       env,

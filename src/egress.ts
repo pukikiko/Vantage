@@ -14,6 +14,14 @@ export interface EgressRequest {
   method?: EgressMethod;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  /**
+   * Optional total body deadline for bounded transfers (HLS segments, maps,
+   * keys, manifests). When set, the response body is streamed straight through
+   * without per-chunk JavaScript wrappers; aborting the fetch signal at the
+   * deadline cancels a stalled body natively. This keeps media relay CPU near
+   * zero so Workers never trip the per-request CPU limit mid-stream.
+   */
+  bodyTimeoutMs?: number;
 }
 
 export interface EgressAttempt {
@@ -114,41 +122,67 @@ function withBodyIdleTimeout(
   if (!body) return null;
   const reader = body.getReader();
   let finished = false;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (finished) return;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      // The timer only runs while a read is actually outstanding. Backpressure
-      // from a slow viewer pauses pulls and must not count as an upstream stall.
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`Upstream sent no data for ${Math.round(timeoutMs / 1000)}s`)),
-          timeoutMs,
-        );
-      });
-      let step: ReadableStreamReadResult<Uint8Array>;
-      try {
-        step = await Promise.race([reader.read(), timeout]);
-      } catch (error) {
-        finished = true;
-        void reader.cancel("upstream stalled").catch(() => undefined);
-        controller.error(error);
-        return;
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
+      while (true) {
+        // The timer only runs while a read is actually outstanding. Backpressure
+        // from a slow viewer pauses pulls and must not count as an upstream stall.
+        clearTimer();
+        timer = setTimeout(() => {
+          timedOut = true;
+          void reader.cancel("upstream stalled").catch(() => undefined);
+        }, timeoutMs);
+        let step: ReadableStreamReadResult<Uint8Array>;
+        try {
+          step = await reader.read();
+        } catch (error) {
+          clearTimer();
+          if (finished) return;
+          finished = true;
+          controller.error(error);
+          return;
+        }
+        clearTimer();
+        if (finished) return;
+        if (timedOut) {
+          finished = true;
+          controller.error(new Error(`Upstream sent no data for ${Math.round(timeoutMs / 1000)}s`));
+          return;
+        }
+        if (step.done) {
+          finished = true;
+          controller.close();
+          return;
+        }
+        if (step.value && step.value.byteLength > 0) {
+          controller.enqueue(step.value);
+          return;
+        }
       }
-      if (step.done) {
-        finished = true;
-        controller.close();
-        return;
-      }
-      if (step.value && step.value.byteLength > 0) controller.enqueue(step.value);
     },
     cancel(reason) {
       finished = true;
+      clearTimer();
       return reader.cancel(reason).catch(() => undefined);
     },
   });
+}
+
+function bodyDeadlineFor(payload: EgressRequest): number {
+  const value = Number(payload.bodyTimeoutMs) || 0;
+  if (value <= 0) return 0;
+  return Math.min(Math.max(value, 1_000), 120_000);
 }
 
 export class UpstreamFailure extends Error {
@@ -214,9 +248,10 @@ export class Egress extends DurableObject<Env> {
 
     const method: EgressMethod = payload.method === "HEAD" ? "HEAD" : "GET";
     const timeoutMs = Math.min(Math.max(Number(payload.timeoutMs) || UPSTREAM_CONNECT_TIMEOUT_MS, 1_000), 60_000);
+    const bodyTimeoutMs = bodyDeadlineFor(payload);
     const headers = sanitizeHeaders(payload.headers);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => controller.abort(), timeoutMs);
     const startedAt = Date.now();
 
     try {
@@ -229,7 +264,8 @@ export class Egress extends DurableObject<Env> {
         signal: controller.signal,
       });
       // Once response headers arrive, stop the connect timer. Streaming bodies
-      // (live TV, long VOD) must not be cut off by it.
+      // (live TV, long VOD) must not be cut off by it unless the caller asked
+      // for a bounded transfer deadline.
       clearTimeout(timer);
 
       const responseHeaders = new Headers(upstream.headers);
@@ -241,8 +277,21 @@ export class Egress extends DurableObject<Env> {
       const colo = coloFromRay(upstream.headers.get("cf-ray"));
       if (colo) responseHeaders.set(META_COLO, colo);
 
-      // Bodies must keep making progress after headers arrive. Give slow but
-      // live streams a generous window while failing truly stalled reads.
+      if (bodyTimeoutMs > 0) {
+        // Bounded transfer: abort natively when the deadline expires and pass
+        // the body through untouched. No per-chunk JS wrappers, no CPU burn.
+        const remaining = bodyTimeoutMs - (Date.now() - startedAt);
+        if (remaining > 0) timer = setTimeout(() => controller.abort(), remaining);
+        else controller.abort();
+        return new Response(upstream.body, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: responseHeaders,
+        });
+      }
+
+      // Long-lived streams keep the idle guard so a half-open upstream can't
+      // pin the relay forever.
       const idleTimeoutMs = Math.min(Math.max(timeoutMs, 8_000), 30_000);
       const body = withBodyIdleTimeout(upstream.body, idleTimeoutMs);
 
@@ -277,9 +326,10 @@ async function fetchDirect(region: RegionId, init: EgressRequest): Promise<Egres
   const target = new URL(init.url);
   const method: EgressMethod = init.method === "HEAD" ? "HEAD" : "GET";
   const timeoutMs = Math.min(Math.max(Number(init.timeoutMs) || UPSTREAM_CONNECT_TIMEOUT_MS, 1_000), 60_000);
+  const bodyTimeoutMs = bodyDeadlineFor(init);
   const headers = sanitizeHeaders(init.headers);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = Date.now();
 
   let upstream: Response;
@@ -300,9 +350,18 @@ async function fetchDirect(region: RegionId, init: EgressRequest): Promise<Egres
   responseHeaders.delete("set-cookie");
   responseHeaders.delete("set-cookie2");
   const colo = coloFromRay(upstream.headers.get("cf-ray"));
-  const idleTimeoutMs = Math.min(Math.max(timeoutMs, 8_000), 30_000);
+  let body: ReadableStream<Uint8Array> | null;
+  if (bodyTimeoutMs > 0) {
+    const remaining = bodyTimeoutMs - (Date.now() - startedAt);
+    if (remaining > 0) timer = setTimeout(() => controller.abort(), remaining);
+    else controller.abort();
+    body = upstream.body;
+  } else {
+    const idleTimeoutMs = Math.min(Math.max(timeoutMs, 8_000), 30_000);
+    body = withBodyIdleTimeout(upstream.body, idleTimeoutMs);
+  }
   return {
-    response: new Response(withBodyIdleTimeout(upstream.body, idleTimeoutMs), {
+    response: new Response(body, {
       status: upstream.status,
       statusText: upstream.statusText,
       headers: responseHeaders,
@@ -343,6 +402,7 @@ async function fetchViaNode(
         method: init.method ?? "GET",
         headers: init.headers ?? {},
         timeoutMs: init.timeoutMs ?? UPSTREAM_CONNECT_TIMEOUT_MS,
+        ...(init.bodyTimeoutMs ? { bodyTimeoutMs: init.bodyTimeoutMs } : {}),
       } satisfies EgressRequest),
     });
   } catch (error) {

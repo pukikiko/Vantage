@@ -5,7 +5,6 @@ import { rewriteManifest } from "../../hls";
 import { checkHttpUrl } from "../../http";
 import type { RegionId } from "../../regions";
 import { pluginProxyHeaders, pluginTextResponse } from "../kit";
-import { readAheadLimitFor, readAheadStream } from "../../streamBuffer";
 import type { PluginStreamContext } from "../types";
 import { USER_AGENT } from "./config";
 import { decryptPremiumPlaylist } from "./premium";
@@ -992,12 +991,7 @@ async function serveDirect(runtime: DaddyliveRuntime, session: LiveSession, targ
       await result.response.body?.cancel().catch(() => undefined);
       return new Response(null, { status: 200, headers });
     }
-    const body = result.response.body
-      ? readAheadStream(result.response.body, {
-          limitBytes: readAheadLimitFor(result.response.headers.get("content-length")),
-        })
-      : null;
-    return new Response(body, { status: 200, headers });
+    return new Response(result.response.body, { status: 200, headers });
   }
   return pluginTextResponse(
     attempts.length ? `Upstream request failed — ${formatAttempts(attempts)}` : "Upstream request failed",
