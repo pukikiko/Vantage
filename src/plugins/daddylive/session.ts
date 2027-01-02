@@ -423,6 +423,11 @@ export async function ensureSessionSingle(
   });
 }
 
+/** Store a session under its preferred key (used to restore a cached fallback). */
+export async function restoreSession(runtime: DaddyliveRuntime, session: LiveSession): Promise<void> {
+  await storeSession(runtime, session);
+}
+
 /**
  * Drop a cached session from memory and D1 so the next request re-resolves it.
  * Used when an upstream expires a stream URL early (404) or keeps answering

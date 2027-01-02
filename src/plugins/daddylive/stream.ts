@@ -23,6 +23,7 @@ import {
   forceResolveForServer,
   invalidateSession,
   peekFreshSession,
+  restoreSession,
   type LiveSession,
 } from "./session";
 import { isSolverFetchRequired, markSolverFetchRequired, solverEndpoint, solverFetch } from "./solver";
@@ -46,9 +47,7 @@ const FETCH_TIMEOUT_MS = 20_000;
 // player in a buffering state forever.
 const MAX_REGION_ATTEMPTS = 3;
 const RETRY_BACKOFF_MS = 250;
-const MEDIA_IDLE_TIMEOUT_MS = 12_000;
 const MEDIA_TOTAL_TIMEOUT_MS = 35_000;
-const MANIFEST_IDLE_TIMEOUT_MS = 8_000;
 const MANIFEST_TOTAL_TIMEOUT_MS = 15_000;
 const TRANSIENT_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 // A first tune may cascade through several players. Bound the total work so a
@@ -143,6 +142,19 @@ function formatPlayerFailures(channelId: number, failures: PlayerFailure[]): str
   return `No DaddyLive player could start channel ${channelId}. ${parts.join("; ")}`.slice(0, 900);
 }
 
+// Matchora ("plus") often serves a low-frame-rate re-encode. When a cached
+// session is from that family, try the better cast player once, then fall back
+// to the cached session if it fails. The attempt timestamp lives in session
+// metadata so plus-only channels don't pay a retry on every playlist reload.
+const CAST_UPGRADE_RETRY_MS = 10 * 60 * 1000;
+
+function shouldTryCastUpgrade(session: LiveSession, preferred: PlayerServer): boolean {
+  if (preferred === "plus" || session.server === "cast") return false;
+  if (session.server !== "plus" && session.meta.family !== "matchora") return false;
+  const checkedAt = Number(session.meta.castUpgradeCheckedAt || 0);
+  return !Number.isFinite(checkedAt) || checkedAt <= 0 || Date.now() - checkedAt > CAST_UPGRADE_RETRY_MS;
+}
+
 async function handlePrimary(runtime: DaddyliveRuntime, locator: ChannelLocator): Promise<Response> {
   const { channelId, server: preferred } = locator;
   const tried = new Set<PlayerServer>();
@@ -154,20 +166,38 @@ async function handlePrimary(runtime: DaddyliveRuntime, locator: ChannelLocator)
   // non-dembed fallbacks so playback doesn't wait on a doomed solve.
   const current = await peekFreshSession(runtime, channelId, preferred).catch(() => null);
   if (current) {
-    tried.add(current.server);
-    const currentIsDembed = current.meta.family === "dembed" || DEMBED_SERVERS.has(current.server);
-    if (!(currentIsDembed && isDembedTokenCoolingDown())) {
+    let active = current;
+    if (shouldTryCastUpgrade(current, preferred)) {
       try {
-        const response = await proxyWithSession(runtime, current, null, deadline);
+        const upgraded = await forceResolveForServer(runtime, channelId, preferred, "cast");
+        const response = await proxyWithSession(runtime, upgraded, null, deadline);
         if (response.status < 400) return response;
-        failures.push({ server: current.server, error: await readErrorText(response) });
       } catch (error) {
-        reportPlayerError(current.server, error);
-        failures.push({ server: current.server, error: resolveErrorMessage(error, current.server) });
+        reportPlayerError("cast", error);
+      }
+      // Remember that the upgrade was tried and restore the working cached
+      // session in case the cast resolve replaced it.
+      active = {
+        ...current,
+        meta: { ...current.meta, castUpgradeCheckedAt: String(Date.now()) },
+      };
+      await restoreSession(runtime, active).catch(() => undefined);
+      tried.add("cast");
+    }
+    tried.add(active.server);
+    const activeIsDembed = active.meta.family === "dembed" || DEMBED_SERVERS.has(active.server);
+    if (!(activeIsDembed && isDembedTokenCoolingDown())) {
+      try {
+        const response = await proxyWithSession(runtime, active, null, deadline);
+        if (response.status < 400) return response;
+        failures.push({ server: active.server, error: await readErrorText(response) });
+      } catch (error) {
+        reportPlayerError(active.server, error);
+        failures.push({ server: active.server, error: resolveErrorMessage(error, active.server) });
       }
     } else {
       failures.push({
-        server: current.server,
+        server: active.server,
         error: "dembed token solver cooling down after a recent failure",
       });
     }
@@ -411,6 +441,15 @@ function mediaLineCount(playlist: string): number {
   return count;
 }
 
+function combineBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.byteLength === 0) return b;
+  if (b.byteLength === 0) return a;
+  const merged = new Uint8Array(a.byteLength + b.byteLength);
+  merged.set(a, 0);
+  merged.set(b, a.byteLength);
+  return merged;
+}
+
 class SegmentReadError extends Error {
   partial: Uint8Array;
   retryable: boolean;
@@ -423,51 +462,10 @@ class SegmentReadError extends Error {
   }
 }
 
-function concatChunkList(chunks: Uint8Array[], total: number): Uint8Array {
-  if (chunks.length === 1) return chunks[0]!;
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
-}
-
-function combineBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  if (a.byteLength === 0) return b;
-  if (b.byteLength === 0) return a;
-  const merged = new Uint8Array(a.byteLength + b.byteLength);
-  merged.set(a, 0);
-  merged.set(b, a.byteLength);
-  return merged;
-}
-
-function readChunkWithTimeout(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  timeoutMs: number,
-): Promise<ReadableStreamReadResult<Uint8Array>> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    reader.read(),
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`Upstream stalled for ${Math.max(1, Math.round(timeoutMs / 1000))}s`)),
-        timeoutMs,
-      );
-    }),
-  ]).finally(() => {
-    if (timer !== undefined) clearTimeout(timer);
-  });
-}
-
 async function readBytesWithLimit(
   response: Response,
   limit: number,
-  options: { idleTimeoutMs?: number; totalTimeoutMs?: number } = {},
 ): Promise<Uint8Array> {
-  const idleTimeoutMs = options.idleTimeoutMs ?? MANIFEST_IDLE_TIMEOUT_MS;
-  const totalTimeoutMs = options.totalTimeoutMs ?? MANIFEST_TOTAL_TIMEOUT_MS;
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > limit) {
     await response.body?.cancel().catch(() => undefined);
@@ -478,41 +476,24 @@ async function readBytesWithLimit(
     );
   }
   if (!response.body) return new Uint8Array(0);
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let timedOut = false;
-  const deadline = Date.now() + totalTimeoutMs;
   try {
-    for (;;) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        timedOut = true;
-        throw new Error(`Upstream download exceeded ${Math.round(totalTimeoutMs / 1000)}s`);
-      }
-      const { value, done } = await readChunkWithTimeout(reader, Math.min(idleTimeoutMs, remaining));
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > limit) {
-        await reader.cancel().catch(() => undefined);
-        throw new SegmentReadError(
-          `Upstream response is larger than ${Math.round(limit / 1024)} KB`,
-          new Uint8Array(0),
-          false,
-        );
-      }
-      chunks.push(value);
+    // Consume the body natively. The per-chunk reader + Promise.race timer loop
+    // this replaces burned 10-30 ms of CPU per multi-MB segment and could trip
+    // the Workers per-request CPU limit mid-playback. Stall/deadline handling
+    // is enforced natively by the egress relay via `bodyTimeoutMs`.
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > limit) {
+      throw new SegmentReadError(
+        `Upstream response is larger than ${Math.round(limit / 1024)} KB`,
+        new Uint8Array(0),
+        false,
+      );
     }
+    return new Uint8Array(buffer);
   } catch (error) {
-    const message = errorMessage(error);
-    const partial = concatChunkList(chunks, total);
-    if (!(error instanceof SegmentReadError)) {
-      await reader.cancel().catch(() => undefined);
-    }
-    throw new SegmentReadError(timedOut ? message : message, partial, !(error instanceof SegmentReadError) || error.retryable);
+    if (error instanceof SegmentReadError) throw error;
+    throw new SegmentReadError(errorMessage(error), new Uint8Array(0), true);
   }
-  return concatChunkList(chunks, total);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -689,6 +670,7 @@ async function fetchResource(
           method: "GET",
           headers: requestHeaders,
           timeoutMs: FETCH_TIMEOUT_MS,
+          bodyTimeoutMs: playlistMode ? MANIFEST_TOTAL_TIMEOUT_MS : MEDIA_TOTAL_TIMEOUT_MS,
         });
       } catch (error) {
         regionFailure = { region, ok: false, error: errorMessage(error) };
@@ -744,13 +726,7 @@ async function fetchResource(
         : MAX_MEDIA_BYTES - (resumeBase?.byteLength ?? 0);
       let newBytes: Uint8Array;
       try {
-        newBytes = await readBytesWithLimit(
-          result.response,
-          remainingLimit,
-          playlistMode
-            ? { idleTimeoutMs: MANIFEST_IDLE_TIMEOUT_MS, totalTimeoutMs: MANIFEST_TOTAL_TIMEOUT_MS }
-            : { idleTimeoutMs: MEDIA_IDLE_TIMEOUT_MS, totalTimeoutMs: MEDIA_TOTAL_TIMEOUT_MS },
-        );
+        newBytes = await readBytesWithLimit(result.response, remainingLimit);
       } catch (error) {
         const partial = error instanceof SegmentReadError ? error.partial : new Uint8Array(0);
         const retryable = !(error instanceof SegmentReadError) || error.retryable;
@@ -803,12 +779,10 @@ async function fetchResource(
               method: "GET",
               headers: upstreamHeaders(session, secondUrl),
               timeoutMs: FETCH_TIMEOUT_MS,
+              bodyTimeoutMs: MANIFEST_TOTAL_TIMEOUT_MS,
             });
             if (second.meta.status >= 200 && second.meta.status < 300) {
-              const secondBytes = await readBytesWithLimit(second.response, MAX_MANIFEST_BYTES, {
-                idleTimeoutMs: MANIFEST_IDLE_TIMEOUT_MS,
-                totalTimeoutMs: MANIFEST_TOTAL_TIMEOUT_MS,
-              });
+              const secondBytes = await readBytesWithLimit(second.response, MAX_MANIFEST_BYTES);
               if (isManifestBytes(secondBytes)) {
                 const secondText = new TextDecoder("utf-8").decode(secondBytes);
                 if (mediaLineCount(secondText) > mediaLineCount(text)) {
